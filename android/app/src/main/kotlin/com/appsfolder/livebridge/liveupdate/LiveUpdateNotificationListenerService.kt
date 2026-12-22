@@ -426,16 +426,21 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         }
 
         internal fun requestCancelSourceNotification(
+            context: Context? = null,
             sourceKey: String?,
-            mirrorKey: String,
-            mirrorNotificationId: Int
+            mirrorKey: String = "",
+            mirrorNotificationId: Int = -1
         ) {
-            val listener = activeInstance ?: return
             val keyToCancel = sourceKey?.takeIf { it.isNotBlank() } ?: return
             rememberProgrammaticReplyCancel(keyToCancel, mirrorKey, mirrorNotificationId)
-            listener.mainHandler.post {
-                runCatching { listener.cancelNotification(keyToCancel) }
-                    .onFailure { Log.w(TAG, "Failed to cancel replied source notification: $keyToCancel", it) }
+            val listener = activeInstance
+            if (listener != null) {
+                listener.mainHandler.post {
+                    runCatching { listener.cancelNotification(keyToCancel) }
+                        .onFailure { Log.w(TAG, "Failed to cancel replied source notification: $keyToCancel", it) }
+                }
+            } else if (context != null) {
+                requestRebindIfEnabled(context, "cancel_replied_source")
             }
         }
 

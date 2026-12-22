@@ -498,7 +498,17 @@ object LiveUpdateNotifier {
                 )
                 return mirroredResult()
             }
-            if (!passesBaseFilters(prefs, sbn, parserDictionary, mediaPlaybackSmartEnabled)) {
+            val isVpnSmartCandidate = prefs.getSmartVpnEnabled() &&
+                    (isLikelyVpnPackage(sbn.packageName.lowercase(Locale.ROOT), parserDictionary) ||
+                        parserDictionary.vpnContextPattern.containsMatchIn(sourceText))
+            if (!passesBaseFilters(
+                    prefs = prefs,
+                    sbn = sbn,
+                    parserDictionary = parserDictionary,
+                    mediaPlaybackSmartEnabled = mediaPlaybackSmartEnabled,
+                    skipPackageAllowlist = isVpnSmartCandidate
+                )
+            ) {
                 val staleAggregateIds = synchronized(stateLock) {
                     clearAggregateTrackingForSbnKeyLocked(sbn.key)
                 }
@@ -782,7 +792,9 @@ object LiveUpdateNotifier {
                 }
 
                 smartMatch != null -> {
-                    if (isUserDismissedMirror(smartMatch.aggregateKey)) {
+                    if (smartRuleIdFromAggregateKey(smartMatch.aggregateKey) != "vpn" &&
+                        isUserDismissedMirror(smartMatch.aggregateKey)
+                    ) {
                         return notMirroredResult()
                     }
                     val routeState = synchronized(stateLock) {
@@ -1675,7 +1687,8 @@ object LiveUpdateNotifier {
         prefs: ConverterPrefs,
         sbn: StatusBarNotification,
         parserDictionary: LiveParserDictionary,
-        mediaPlaybackSmartEnabled: Boolean
+        mediaPlaybackSmartEnabled: Boolean,
+        skipPackageAllowlist: Boolean = false
     ): Boolean {
         val source = sbn.notification
 
@@ -1690,7 +1703,7 @@ object LiveUpdateNotifier {
             return false
         }
 
-        return prefs.isPackageAllowed(sbn.packageName)
+        return skipPackageAllowlist || prefs.isPackageAllowed(sbn.packageName)
     }
 
     private fun passesCoreFilters(
@@ -2558,13 +2571,22 @@ object LiveUpdateNotifier {
         }
 
         val likelyVpnPackage = isLikelyVpnPackage(packageNameLower, parserDictionary)
+        if (likelyVpnPackage) {
+            return SmartStageMatch(
+                aggregateKey = "$packageNameLower:vpn:vpn",
+                stageValue = 1,
+                maxStage = 1,
+                compactOrderCode = null,
+                keepHighestStage = false
+            )
+        }
         val hasVpnContext = combinedText.isNotBlank() &&
             parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
         val hasSpeed = combinedText.isNotBlank() && hasVpnSpeedPattern(combinedText, parserDictionary)
-        if (!likelyVpnPackage && !hasVpnContext && !hasSpeed) {
+        if (!hasVpnContext && !hasSpeed) {
             return null
         }
-        // Avoid mirroring transient non-ongoing VPN alerts (e.g., promo/error) unless they have speed figures.
+        // Only require FLAG_ONGOING_EVENT for unknown packages to keep non-VPN promos out.
         val isOngoing = (source.flags and Notification.FLAG_ONGOING_EVENT) != 0
         if (!isOngoing && !hasSpeed) {
             return null

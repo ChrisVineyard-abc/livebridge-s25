@@ -360,10 +360,9 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         if (!originalRemovalPolicy.mayRemove(removalKey, SystemClock.elapsedRealtime(), persistent = false)) return
         val isVpnSource = LiveUpdateNotifier.isTrackedVpnSourceKey(sbn.key)
         rememberSelfDismissedSourceKey(sbn.key)
-        // Do not retain a VPN mirror blindly after snoozing; reconcile checks both active and snoozed system records.
-        if (!isVpnSource) {
-            sourceLifecycle.retainMirrorAfterRemoval(sbn.key)
-        }
+        // Always retain after self-dismissal so onNotificationRemoved does not kill our own mirror.
+        // For VPN, cancelInactiveVpnMirrors + active/snoozed reconciliation cleanly tears it down on disconnect.
+        sourceLifecycle.retainMirrorAfterRemoval(sbn.key)
         try {
             if (isVpnSource && (sbn.isOngoing || !sbn.isClearable)) {
                 val sourceKey = sbn.key

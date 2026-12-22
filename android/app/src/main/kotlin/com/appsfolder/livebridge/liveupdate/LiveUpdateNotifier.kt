@@ -45,12 +45,13 @@ object LiveUpdateNotifier {
     private const val TWO_GIS_PACKAGE = "ru.dublgis.dgismobile"
 
     private val vpnDisconnectedStatePattern = Regex(
-        """\b(disconnected|not\s+connected|connection\s+lost|vpn\s+off|stopped|paused|ngắt\s+kết\s+nối|đã\s+ngắt|chưa\s+kết\s+nối|tạm\s+dừng|desconectado|getrennt)\b|отключ\p{L}*""",
+        """\b(disconnected|not\s+connected|connection\s+lost|vpn\s+off|đã\s+ngắt|chưa\s+kết\s+nối|desconectado|getrennt)\b|отключ(?:ен|ена|ено|ены)\b""",
         RegexOption.IGNORE_CASE
     )
-    private val activeVpnSourceKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val activeVpnSourceKeys = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val VPN_TRANSPORT_GRACE_MS = 3_000L
 
-    internal fun isTrackedVpnSourceKey(key: String): Boolean = activeVpnSourceKeys.contains(key)
+    internal fun isTrackedVpnSourceKey(key: String): Boolean = activeVpnSourceKeys.containsKey(key)
 
     internal fun hasActiveVpnTransport(context: Context): Boolean {
         return try {
@@ -66,8 +67,11 @@ object LiveUpdateNotifier {
     internal fun cancelInactiveVpnMirrors(context: Context) {
         if (activeVpnSourceKeys.isEmpty()) return
         if (hasActiveVpnTransport(context)) return
-        val keys = activeVpnSourceKeys.toList()
-        keys.forEach { key ->
+        val nowMs = SystemClock.elapsedRealtime()
+        val expiredKeys = activeVpnSourceKeys.entries
+            .filter { nowMs - it.value >= VPN_TRANSPORT_GRACE_MS }
+            .map { it.key }
+        expiredKeys.forEach { key ->
             activeVpnSourceKeys.remove(key)
             cancelMirroredSourceKey(context, key)
         }
@@ -895,7 +899,7 @@ object LiveUpdateNotifier {
                         ProgressOverride(routeState.stageValue, routeState.stageMax)
                     }
                     if (smartRuleId == "vpn") {
-                        activeVpnSourceKeys.add(sourceSbn.key)
+                        activeVpnSourceKeys.putIfAbsent(sourceSbn.key, SystemClock.elapsedRealtime())
                     } else {
                         activeVpnSourceKeys.remove(sourceSbn.key)
                     }
@@ -2393,11 +2397,14 @@ object LiveUpdateNotifier {
             if (rule.id == "vpn" && !vpnEnabled) {
                 continue
             }
-            if (rule.id == "vpn" && vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
-                continue
-            }
-            if (rule.id == "vpn" && !hasVpnSpeedPattern(combinedText, parserDictionary)) {
-                continue
+            if (rule.id == "vpn") {
+                val vpnStatusText = listOfNotNull(
+                    source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+                    source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                ).joinToString(" ")
+                if (vpnStatusText.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(vpnStatusText)) {
+                    continue
+                }
             }
             if (!rule.isRelevant(packageLower, combinedText)) {
                 continue
@@ -2537,24 +2544,29 @@ object LiveUpdateNotifier {
         source: Notification,
         parserDictionary: LiveParserDictionary
     ): SmartStageMatch? {
-        val combinedText = collectNotificationText(
+        val combinedText = collectVpnDetectionText(
             notification = source,
             fallbackTitle = packageNameLower,
             includeRemoteViewTexts = true
         )
-        if (combinedText.isBlank()) {
-            return null
-        }
-        if (vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
-            return null
-        }
-        if (!hasVpnSpeedPattern(combinedText, parserDictionary)) {
+        val statusTextOnly = listOfNotNull(
+            source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        ).joinToString(" ")
+        if (statusTextOnly.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(statusTextOnly)) {
             return null
         }
 
         val likelyVpnPackage = isLikelyVpnPackage(packageNameLower, parserDictionary)
-        val hasVpnContext = parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
-        if (!likelyVpnPackage && !hasVpnContext) {
+        val hasVpnContext = combinedText.isNotBlank() &&
+            parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
+        val hasSpeed = combinedText.isNotBlank() && hasVpnSpeedPattern(combinedText, parserDictionary)
+        if (!likelyVpnPackage && !hasVpnContext && !hasSpeed) {
+            return null
+        }
+        // Avoid mirroring transient non-ongoing VPN alerts (e.g., promo/error) unless they have speed figures.
+        val isOngoing = (source.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (!isOngoing && !hasSpeed) {
             return null
         }
 
@@ -4890,10 +4902,19 @@ object LiveUpdateNotifier {
         if (combinedText.isBlank()) {
             return false
         }
-        if (vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
+        val statusTextOnly = listOfNotNull(
+            source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
+            source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        ).joinToString(" ")
+        if (statusTextOnly.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(statusTextOnly)) {
             val likelyVpnPackage = isLikelyVpnPackage(packageLower, parserDictionary)
             val hasVpnContext = parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
             return likelyVpnPackage || hasVpnContext
+        }
+        // Do not suppress ongoing VPN status notifications even when the app omits speed figures.
+        val isOngoing = (source.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        if (isOngoing) {
+            return false
         }
         if (hasVpnSpeedPattern(combinedText, parserDictionary)) {
             return false

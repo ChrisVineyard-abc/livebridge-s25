@@ -25,6 +25,8 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
@@ -41,6 +43,35 @@ import kotlin.random.Random
 object LiveUpdateNotifier {
     const val CHANNEL_ID = "livebridge_promoted_updates"
     private const val TWO_GIS_PACKAGE = "ru.dublgis.dgismobile"
+
+    private val vpnDisconnectedStatePattern = Regex(
+        """\b(disconnected|not\s+connected|connection\s+lost|vpn\s+off|stopped|paused|ngắt\s+kết\s+nối|đã\s+ngắt|chưa\s+kết\s+nối|tạm\s+dừng|desconectado|getrennt)\b|отключ\p{L}*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val activeVpnSourceKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    internal fun isTrackedVpnSourceKey(key: String): Boolean = activeVpnSourceKeys.contains(key)
+
+    internal fun hasActiveVpnTransport(context: Context): Boolean {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            cm.allNetworks.any { network ->
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    internal fun cancelInactiveVpnMirrors(context: Context) {
+        if (activeVpnSourceKeys.isEmpty()) return
+        if (hasActiveVpnTransport(context)) return
+        val keys = activeVpnSourceKeys.toList()
+        keys.forEach { key ->
+            activeVpnSourceKeys.remove(key)
+            cancelMirroredSourceKey(context, key)
+        }
+    }
 
     private const val CHANNEL_NAME = "LiveBridge Updates"
     private const val TAG = "LiveUpdateNotifier"
@@ -862,6 +893,11 @@ object LiveUpdateNotifier {
                         null
                     } else {
                         ProgressOverride(routeState.stageValue, routeState.stageMax)
+                    }
+                    if (smartRuleId == "vpn") {
+                        activeVpnSourceKeys.add(sourceSbn.key)
+                    } else {
+                        activeVpnSourceKeys.remove(sourceSbn.key)
                     }
 
                     val notification = buildMirroredNotification(
@@ -2035,7 +2071,7 @@ object LiveUpdateNotifier {
         } else {
             ReplySessionRegistry.remove(sbn.key)
         }
-        if (preferMediaControls || callMirrorActive || sourceHasReplyAction) {
+        if (preferMediaControls || callMirrorActive || sourceHasReplyAction || smartRuleId == "vpn") {
             copySourceActions(
                 context = context,
                 source = source,
@@ -2357,6 +2393,9 @@ object LiveUpdateNotifier {
             if (rule.id == "vpn" && !vpnEnabled) {
                 continue
             }
+            if (rule.id == "vpn" && vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
+                continue
+            }
             if (rule.id == "vpn" && !hasVpnSpeedPattern(combinedText, parserDictionary)) {
                 continue
             }
@@ -2504,6 +2543,9 @@ object LiveUpdateNotifier {
             includeRemoteViewTexts = true
         )
         if (combinedText.isBlank()) {
+            return null
+        }
+        if (vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
             return null
         }
         if (!hasVpnSpeedPattern(combinedText, parserDictionary)) {
@@ -4847,6 +4889,11 @@ object LiveUpdateNotifier {
         )
         if (combinedText.isBlank()) {
             return false
+        }
+        if (vpnDisconnectedStatePattern.containsMatchIn(combinedText)) {
+            val likelyVpnPackage = isLikelyVpnPackage(packageLower, parserDictionary)
+            val hasVpnContext = parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
+            return likelyVpnPackage || hasVpnContext
         }
         if (hasVpnSpeedPattern(combinedText, parserDictionary)) {
             return false

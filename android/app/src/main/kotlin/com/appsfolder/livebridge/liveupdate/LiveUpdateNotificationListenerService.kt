@@ -208,7 +208,21 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
     }
 
     private fun reconcileSources(snapshots: List<StatusBarNotification>) {
-        val activeKeys = snapshots.asSequence().filter { it.packageName != packageName }.map { it.key }.toSet()
+        LiveUpdateNotifier.cancelInactiveVpnMirrors(applicationContext)
+        val snoozedKeys = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { snoozedNotifications }.getOrNull()
+                ?.asSequence()
+                ?.filter { it.packageName != packageName }
+                ?.map { it.key }
+                ?.toSet()
+                .orEmpty()
+        } else {
+            emptySet()
+        }
+        val activeKeys = snapshots.asSequence()
+            .filter { it.packageName != packageName }
+            .map { it.key }
+            .toSet() + snoozedKeys
         val missing = sourceLifecycle.reconcile(activeKeys, LiveUpdateNotifier.trackedSourceKeys())
         if (missing.isNotEmpty()) refreshPolicy.invalidate()
         for (key in missing) {
@@ -344,10 +358,38 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         val contentRevision = "$title\n${extractLogText(sbn.notification)}\n$progress/$progressMax/$progressIndeterminate".hashCode()
         val removalKey = "${sbn.packageName}|${sbn.notification.channelId}|${sbn.id}|$contentRevision"
         if (!originalRemovalPolicy.mayRemove(removalKey, SystemClock.elapsedRealtime(), persistent = false)) return
+        val isVpnSource = LiveUpdateNotifier.isTrackedVpnSourceKey(sbn.key)
         rememberSelfDismissedSourceKey(sbn.key)
-        sourceLifecycle.retainMirrorAfterRemoval(sbn.key)
+        // Do not retain a VPN mirror blindly after snoozing; reconcile checks both active and snoozed system records.
+        if (!isVpnSource) {
+            sourceLifecycle.retainMirrorAfterRemoval(sbn.key)
+        }
         try {
-            if (sbn.isOngoing || !sbn.isClearable) {
+            if (isVpnSource && (sbn.isOngoing || !sbn.isClearable)) {
+                val sourceKey = sbn.key
+                cancelNotification(sourceKey)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    mainHandler.postDelayed(
+                        {
+                            if (!listenerConnected || !LiveUpdateNotifier.isTrackedVpnSourceKey(sourceKey)) {
+                                return@postDelayed
+                            }
+                            if (!LiveUpdateNotifier.hasActiveVpnTransport(applicationContext)) {
+                                LiveUpdateNotifier.cancelInactiveVpnMirrors(applicationContext)
+                                return@postDelayed
+                            }
+                            val stillActive = runCatching {
+                                activeNotifications?.any { it.key == sourceKey } == true
+                            }.getOrDefault(false)
+                            if (stillActive) {
+                                runCatching { snoozeNotification(sourceKey, VPN_SOURCE_SNOOZE_MS) }
+                                    .onFailure { Log.w(TAG, "Failed to snooze VPN source fallback: $sourceKey", it) }
+                            }
+                        },
+                        VPN_SOURCE_DISMISS_VERIFY_DELAY_MS
+                    )
+                }
+            } else if (sbn.isOngoing || !sbn.isClearable) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     snoozeNotification(sbn.key, ONGOING_SNOOZE_DURATION_MS)
                 }
@@ -461,6 +503,8 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         private const val MAX_REBIND_ATTEMPTS = 6
         private const val SNAPSHOT_SYNC_INTERVAL_MS = 4_000L
         private const val ONGOING_SNOOZE_DURATION_MS = 86_400_000L
+        private const val VPN_SOURCE_DISMISS_VERIFY_DELAY_MS = 1_200L
+        private const val VPN_SOURCE_SNOOZE_MS = 12 * 60 * 60 * 1000L
 
         fun requestRebindIfEnabled(context: Context, reason: String): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {

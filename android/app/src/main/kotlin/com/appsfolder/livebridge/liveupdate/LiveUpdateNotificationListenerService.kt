@@ -376,9 +376,11 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         if (!shouldDismiss) {
             return
         }
-        // Never snooze VPN source notifications for 24h so disabling/uninstalling LiveBridge
-        // never leaves the original VPN notification stuck hidden in Android's pending snooze list.
-        if (LiveUpdateNotifier.isTrackedVpnSourceKey(sbn.key)) {
+        // Never snooze VPN source notifications for 24h (regardless of smart/bypass path) so
+        // disabling/uninstalling LiveBridge never leaves the original VPN notification stuck hidden.
+        if (LiveUpdateNotifier.isTrackedVpnSourceKey(sbn.key) ||
+            LiveUpdateNotifier.isVpnPackageName(applicationContext, prefs, sbn.packageName)
+        ) {
             return
         }
 

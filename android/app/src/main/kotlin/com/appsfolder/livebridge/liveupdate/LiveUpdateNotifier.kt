@@ -53,6 +53,17 @@ object LiveUpdateNotifier {
 
     internal fun isTrackedVpnSourceKey(key: String): Boolean = activeVpnSourceKeys.containsKey(key)
 
+    internal fun isVpnPackageName(context: Context, prefs: ConverterPrefs, packageName: String): Boolean {
+        val lower = packageName.lowercase(Locale.ROOT)
+        if (lower.contains("surfshark") || lower.contains("vpn") || lower.contains("wireguard") || lower.contains("warp")) {
+            return true
+        }
+        return runCatching {
+            val dict = LiveParserDictionaryLoader.get(context, prefs)
+            isLikelyVpnPackage(lower, dict)
+        }.getOrDefault(false)
+    }
+
     internal fun hasActiveVpnTransport(context: Context): Boolean {
         return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
@@ -626,6 +637,9 @@ object LiveUpdateNotifier {
                     clearAggregateTrackingForSbnKeyLocked(sbn.key)
                 }
                 staleAggregateIds.forEach { cancelMirroredNotification(manager, it) }
+                if (isVpnPackageName(context, prefs, sbn.packageName)) {
+                    activeVpnSourceKeys.putIfAbsent(sbn.key, SystemClock.elapsedRealtime())
+                }
 
                 val notification = buildMirroredNotification(
                     context = context,
@@ -2304,7 +2318,13 @@ object LiveUpdateNotifier {
             }
         }.getOrNull()
         tapIntent?.let(builder::setContentIntent)
-        if (preferMediaControls || callMirrorActive || smartRuleId == "vpn") {
+        if (preferMediaControls ||
+            callMirrorActive ||
+            smartRuleId == "vpn" ||
+            mirrorChannel == MirrorNotificationChannel.NETWORK_CONNECTIONS ||
+            mirrorChannel == MirrorNotificationChannel.BYPASS ||
+            isLikelyVpnPackage(sourcePackageNameLower, parserDictionary)
+        ) {
             copySourceActions(
                 context = context,
                 source = source,

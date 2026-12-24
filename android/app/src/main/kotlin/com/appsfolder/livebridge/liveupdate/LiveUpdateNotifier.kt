@@ -88,6 +88,88 @@ object LiveUpdateNotifier {
         }
     }
 
+    private val appIconAccentColorCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    private fun resolveAppIconAccentColor(
+        context: Context,
+        packageName: String,
+        fallbackSourceColor: Int
+    ): Int {
+        val key = packageName.lowercase(Locale.ROOT)
+        appIconAccentColorCache[key]?.let { return it }
+
+        val extracted = extractDominantIconColor(context, packageName)
+        val chosen = when {
+            extracted != null -> extracted
+            fallbackSourceColor != Notification.COLOR_DEFAULT -> normalizePillAccentColor(fallbackSourceColor)
+            else -> progressColor
+        }
+        appIconAccentColorCache[key] = chosen
+        return chosen
+    }
+
+    private fun extractDominantIconColor(context: Context, packageName: String): Int? {
+        return runCatching {
+            val drawable = context.packageManager.getApplicationIcon(packageName)
+            val size = 24
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+
+            val bucketCount = 24
+            val bucketWeight = FloatArray(bucketCount)
+            val bucketR = FloatArray(bucketCount)
+            val bucketG = FloatArray(bucketCount)
+            val bucketB = FloatArray(bucketCount)
+            val hsv = FloatArray(3)
+
+            for (y in 0 until size) {
+                for (x in 0 until size) {
+                    val px = bitmap.getPixel(x, y)
+                    val alpha = Color.alpha(px)
+                    if (alpha < 180) continue
+                    Color.colorToHSV(px, hsv)
+                    val sat = hsv[1]
+                    val value = hsv[2]
+                    // Ignore near-white, near-black, and low-saturation neutral grays
+                    if (sat < 0.22f || value < 0.18f || (value > 0.94f && sat < 0.30f)) continue
+                    val bucket = ((hsv[0] / 360f) * bucketCount).toInt().coerceIn(0, bucketCount - 1)
+                    val weight = sat * (0.4f + 0.6f * value)
+                    bucketWeight[bucket] += weight
+                    bucketR[bucket] += Color.red(px) * weight
+                    bucketG[bucket] += Color.green(px) * weight
+                    bucketB[bucket] += Color.blue(px) * weight
+                }
+            }
+            bitmap.recycle()
+
+            var bestBucket = -1
+            var bestWeight = 0f
+            for (i in 0 until bucketCount) {
+                if (bucketWeight[i] > bestWeight) {
+                    bestWeight = bucketWeight[i]
+                    bestBucket = i
+                }
+            }
+            if (bestBucket < 0 || bestWeight <= 0f) return@runCatching null
+
+            val avgR = (bucketR[bestBucket] / bestWeight).roundToInt().coerceIn(0, 255)
+            val avgG = (bucketG[bestBucket] / bestWeight).roundToInt().coerceIn(0, 255)
+            val avgB = (bucketB[bestBucket] / bestWeight).roundToInt().coerceIn(0, 255)
+            normalizePillAccentColor(Color.rgb(avgR, avgG, avgB))
+        }.getOrNull()
+    }
+
+    private fun normalizePillAccentColor(rawColor: Int): Int {
+        val hsv = FloatArray(3)
+        Color.colorToHSV(rawColor, hsv)
+        // Keep saturation vivid and brightness readable behind white pill text
+        hsv[1] = hsv[1].coerceIn(0.48f, 0.85f)
+        hsv[2] = hsv[2].coerceIn(0.42f, 0.74f)
+        return Color.HSVToColor(255, hsv)
+    }
+
     private const val CHANNEL_NAME = "LiveBridge Updates"
     private const val TAG = "LiveUpdateNotifier"
     private const val MAX_MIRRORED_ACTIONS = 3
@@ -2144,9 +2226,13 @@ object LiveUpdateNotifier {
             null
         }
 
-        // Always use LiveBridge's One UI accent blue (#387AFF) so mirrored pills (e.g. Play Store's
-        // #01875F green source.color) consistently match the app's blue accent instead of teal/green.
-        val resolvedColor = progressColor
+        // Match the Now Bar pill color to the source app's dominant icon accent color,
+        // falling back to source.color and finally LiveBridge's One UI blue (#387AFF).
+        val resolvedColor = resolveAppIconAccentColor(
+            context = context,
+            packageName = sbn.packageName,
+            fallbackSourceColor = source.color
+        )
         val combinedStatusText = "$contentTitle $contentText ${smartShortTextOverride.orEmpty()}"
         val isProgressComplete = hasProgress && (
             (determinateProgressPercent != null && determinateProgressPercent >= 100) ||

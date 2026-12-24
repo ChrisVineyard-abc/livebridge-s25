@@ -7,6 +7,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.appsfolder.livebridge.liveupdate.ConverterPrefs
 import com.appsfolder.livebridge.liveupdate.LiveParserDictionaryLoader
 import com.appsfolder.livebridge.liveupdate.LiveUpdateNotificationListenerService
 import com.appsfolder.livebridge.liveupdate.UpdateCheckScheduler
@@ -116,10 +117,12 @@ data class LiveBridgeUiState(
     val wearOsAvailable: Boolean = false,
     val wearOsEnabled: Boolean = false,
     val keepAliveForeground: Boolean = false,
+    val snoozedPollIntervalMs: Long = ConverterPrefs.DEFAULT_SNOOZED_POLL_INTERVAL_MS,
     val syncDnd: Boolean = true,
     val preventMirrorDismiss: Boolean = false,
     val hideLockscreenContent: Boolean = false,
     val convertedSound: Boolean = false,
+    val perAppSound: Boolean = false,
     val convertedVibration: Boolean = false,
     val hintsDisabled: Boolean = false,
     // Settings: Channels & Text Filters
@@ -248,10 +251,12 @@ class LiveBridgeViewModel(application: Application) : AndroidViewModel(applicati
                 wearOsAvailable = repo.isWearOsAvailable(),
                 wearOsEnabled = repo.isWearOsEnabled(),
                 keepAliveForeground = prefs.getKeepAliveForegroundEnabled(),
+                snoozedPollIntervalMs = prefs.getSnoozedPollIntervalMs(),
                 syncDnd = prefs.getSyncDndEnabled(),
                 preventMirrorDismiss = prefs.getPreventMirrorDismissEnabled(),
                 hideLockscreenContent = prefs.getHideLockscreenContentEnabled(),
                 convertedSound = prefs.getConvertedNotificationSoundEnabled(),
+                perAppSound = prefs.getPerAppNotificationSoundEnabled(),
                 convertedVibration = prefs.getConvertedNotificationVibrationEnabled(),
                 hintsDisabled = prefs.getHintsDisabled(),
                 textFilters = textFilters,
@@ -718,6 +723,13 @@ class LiveBridgeViewModel(application: Application) : AndroidViewModel(applicati
         repo.syncKeepAliveForegroundService()
     }
 
+    fun setSnoozedPollIntervalMs(ms: Long) {
+        repo.prefs.setSnoozedPollIntervalMs(ms)
+        val clamped = repo.prefs.getSnoozedPollIntervalMs()
+        _uiState.update { it.copy(snoozedPollIntervalMs = clamped) }
+        LiveUpdateNotificationListenerService.rescheduleSnoozedPoll()
+    }
+
     fun setSyncDnd(v: Boolean) {
         repo.prefs.setSyncDndEnabled(v)
         _uiState.update { it.copy(syncDnd = v) }
@@ -738,6 +750,12 @@ class LiveBridgeViewModel(application: Application) : AndroidViewModel(applicati
         repo.prefs.setConvertedNotificationSoundEnabled(v)
         LiveUpdateNotifier.ensureChannel(getApplication())
         _uiState.update { it.copy(convertedSound = v) }
+    }
+
+    fun setPerAppSound(v: Boolean) {
+        repo.prefs.setPerAppNotificationSoundEnabled(v)
+        LiveUpdateNotifier.ensureChannel(getApplication())
+        _uiState.update { it.copy(perAppSound = v) }
     }
 
     fun setConvertedVibration(v: Boolean) {

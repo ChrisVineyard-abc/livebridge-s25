@@ -21,9 +21,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -33,10 +36,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.appsfolder.livebridge.R
+import com.appsfolder.livebridge.wear.WatchAppStatus
+import com.appsfolder.livebridge.wear.WatchEntry
+import com.appsfolder.livebridge.wear.WatchInstaller
+import com.appsfolder.livebridge.wear.WatchPairingState
+import com.appsfolder.livebridge.wear.WatchUpdateState
 import com.appsfolder.livebridge.data.AppThemeMode
 import com.appsfolder.livebridge.data.LiveBridgeConstants
 import com.appsfolder.livebridge.data.LiveBridgeUiState
@@ -528,6 +537,11 @@ fun SettingsAppConfigScreen(
     var logMbFloat by remember(initialMb) { mutableFloatStateOf(initialMb.toFloat()) }
     val snappedMb = logMbFloat.roundToInt().coerceIn(1, 25)
 
+    val initialPollSec = (state.snoozedPollIntervalMs / 1000f).coerceIn(0.1f, 5.0f)
+    var pollSecFloat by remember(state.snoozedPollIntervalMs) { mutableFloatStateOf(initialPollSec) }
+    val snappedPollMs = (pollSecFloat * 10f).roundToInt().coerceIn(1, 50) * 100L
+    val pollLabel = String.format(java.util.Locale.US, "%.1fs", snappedPollMs / 1000f)
+
     val themeLabel = when (state.appThemeMode) {
         AppThemeMode.SYSTEM -> s.themeSystem
         AppThemeMode.LIGHT -> s.themeLight
@@ -584,6 +598,9 @@ fun SettingsAppConfigScreen(
                     summary = s.sourceChannelsDescription,
                     onClick = onOpenSourceChannels
                 )
+                var showWatchInstallerSheet by rememberSaveable { mutableStateOf(false) }
+                val localContext = LocalContext.current
+                val watchInstallerAvailable = remember(localContext) { WatchInstaller.available(localContext) }
                 OneUiListRow(
                     title = s.wearOsTitle,
                     summary = if (state.wearOsAvailable) s.wearOsDescription else s.wearOsUnavailable,
@@ -597,6 +614,21 @@ fun SettingsAppConfigScreen(
                     },
                     onClick = { viewModel.setWearOsEnabled(!state.wearOsEnabled) }
                 )
+                if (state.wearOsAvailable && watchInstallerAvailable) {
+                    OneUiListRow(
+                        title = "Wear OS companion app",
+                        summary = "Install or update LiveBridge on your Galaxy Watch for Now Bar support",
+                        onClick = { showWatchInstallerSheet = true }
+                    )
+                }
+                if (showWatchInstallerSheet) {
+                    WearCompanionInstallerSheet(
+                        onDismiss = {
+                            WatchInstaller.resetPairing()
+                            showWatchInstallerSheet = false
+                        }
+                    )
+                }
                 OneUiListRow(
                     title = s.keepAliveForegroundTitle,
                     summary = s.keepAliveForegroundDescription,
@@ -628,6 +660,12 @@ fun SettingsAppConfigScreen(
                     onClick = { viewModel.setConvertedSound(!state.convertedSound) }
                 )
                 OneUiListRow(
+                    title = s.perAppSoundTitle,
+                    summary = s.perAppSoundDescription,
+                    trailing = { OneUiSwitch(state.perAppSound, viewModel::setPerAppSound) },
+                    onClick = { viewModel.setPerAppSound(!state.perAppSound) }
+                )
+                OneUiListRow(
                     title = s.convertedVibrationTitle,
                     summary = s.convertedVibrationDescription,
                     trailing = { OneUiSwitch(state.convertedVibration, viewModel::setConvertedVibration) },
@@ -636,10 +674,34 @@ fun SettingsAppConfigScreen(
                 OneUiListRow(
                     title = s.disableHintsTitle,
                     summary = s.disableHintsDescription,
-                    showDivider = false,
                     trailing = { OneUiSwitch(state.hintsDisabled, viewModel::setHintsDisabled) },
                     onClick = { viewModel.setHintsDisabled(!state.hintsDisabled) }
                 )
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Live progress refresh interval",
+                                style = OneUi.type.listPrimary,
+                                color = c.onSurface
+                            )
+                            Text(
+                                "How often hidden downloads and Play Store updates refresh (0.1s–5.0s)",
+                                style = OneUi.type.listSecondary,
+                                color = c.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Text(pollLabel, style = OneUi.type.button, color = c.accent)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    OneUiSlider(
+                        value = pollSecFloat,
+                        valueRange = 0.1f..5.0f,
+                        onValueChange = { pollSecFloat = it },
+                        onValueChangeFinished = { viewModel.setSnoozedPollIntervalMs(snappedPollMs) }
+                    )
+                }
             }
         }
 
@@ -1080,6 +1142,236 @@ fun SettingsBackupRestoreScreen(
                     onClick = { viewModel.importSettingsBackupFromClipboard() }
                 )
             }
+        }
+    }
+}
+
+@Composable
+internal fun WearCompanionInstallerSheet(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val c = OneUi.colors
+    val watches by WatchInstaller.watches.collectAsState()
+    val updateState by WatchInstaller.update.collectAsState()
+    val pairingState by WatchInstaller.pairing.collectAsState()
+    var pairingNodeId by remember { mutableStateOf<String?>(null) }
+    var pairingCode by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        WatchInstaller.refresh(context)
+    }
+    DisposableEffect(Unit) {
+        onDispose { WatchInstaller.stopPairing() }
+    }
+
+    OneUiBottomSheet(onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Wear OS Companion",
+                style = OneUi.type.subpageTitle,
+                color = c.onSurface
+            )
+            val activePairNode = pairingNodeId
+            if (activePairNode != null) {
+                Text(
+                    text = "On your watch, open Settings → Developer options → Wireless debugging → Pair new device (same Wi-Fi).",
+                    style = OneUi.type.body,
+                    color = c.onSurfaceVariant
+                )
+                when (val ps = pairingState) {
+                    WatchPairingState.Idle,
+                    WatchPairingState.Searching -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OneUiLoadingIndicator(size = 22.dp)
+                            Text("Searching for watch on Wi-Fi…", style = OneUi.type.body, color = c.onSurface)
+                        }
+                    }
+                    is WatchPairingState.Found -> {
+                        Text(
+                            text = "Watch found (${ps.host}). Enter the 6-digit pairing code:",
+                            style = OneUi.type.body,
+                            color = c.onSurface
+                        )
+                        OutlinedTextField(
+                            value = pairingCode,
+                            onValueChange = { pairingCode = it.filter(Char::isDigit).take(6) },
+                            label = { Text("6-digit pairing code") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OneUiCapsuleButton(
+                            text = "Pair & Install",
+                            enabled = pairingCode.length == 6,
+                            accentFilled = true,
+                            onClick = { WatchInstaller.pairAndInstall(context, activePairNode, pairingCode) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    WatchPairingState.Pairing -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OneUiLoadingIndicator(size = 22.dp)
+                            Text("Pairing with watch…", style = OneUi.type.body, color = c.onSurface)
+                        }
+                    }
+                    WatchPairingState.Installing -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OneUiLoadingIndicator(size = 22.dp)
+                            Text("Installing LiveBridge on watch…", style = OneUi.type.body, color = c.onSurface)
+                        }
+                    }
+                    WatchPairingState.Installed -> {
+                        Text(
+                            text = "Installed on your watch! Live Updates will now appear in the Watch Now Bar.",
+                            style = OneUi.type.body,
+                            color = c.positive
+                        )
+                        OneUiCapsuleButton(
+                            text = "Done",
+                            accentFilled = true,
+                            onClick = {
+                                pairingNodeId = null
+                                pairingCode = ""
+                                WatchInstaller.resetPairing()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    is WatchPairingState.Failed -> {
+                        Text(
+                            text = "Install failed: ${ps.reason}",
+                            style = OneUi.type.body,
+                            color = c.negative
+                        )
+                        OneUiCapsuleButton(
+                            text = "Try again",
+                            accentFilled = true,
+                            onClick = {
+                                pairingCode = ""
+                                WatchInstaller.startPairing(context)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                OneUiCapsuleButton(
+                    text = "Back",
+                    accentFilled = false,
+                    onClick = {
+                        WatchInstaller.resetPairing()
+                        pairingNodeId = null
+                        pairingCode = ""
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                val list = watches
+                when {
+                    list == null -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OneUiLoadingIndicator(size = 22.dp)
+                            Text("Looking for paired Wear OS watches…", style = OneUi.type.body, color = c.onSurfaceVariant)
+                        }
+                    }
+                    list.isEmpty() -> {
+                        Text(
+                            text = "No connected Wear OS watches detected. Make sure your watch is connected via Galaxy Wearable.",
+                            style = OneUi.type.body,
+                            color = c.onSurfaceVariant
+                        )
+                    }
+                    else -> {
+                        list.forEach { watch ->
+                            WatchInstallerRow(
+                                watch = watch,
+                                updateState = updateState,
+                                onInstall = {
+                                    pairingNodeId = watch.nodeId
+                                    pairingCode = ""
+                                    WatchInstaller.startPairing(context)
+                                },
+                                onUpdate = { WatchInstaller.sendUpdate(context, watch.nodeId) }
+                            )
+                        }
+                    }
+                }
+                OneUiCapsuleButton(
+                    text = "Refresh watches",
+                    accentFilled = false,
+                    onClick = { WatchInstaller.refresh(context) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun WatchInstallerRow(
+    watch: WatchEntry,
+    updateState: WatchUpdateState,
+    onInstall: () -> Unit,
+    onUpdate: () -> Unit
+) {
+    val c = OneUi.colors
+    val statusText = when {
+        updateState is WatchUpdateState.Sending && updateState.nodeId == watch.nodeId -> "Sending update to watch…"
+        updateState is WatchUpdateState.Sent && updateState.nodeId == watch.nodeId -> "Update sent — confirm on watch if prompted"
+        updateState is WatchUpdateState.Failed && updateState.nodeId == watch.nodeId -> "Update failed: ${updateState.reason}"
+        watch.status == WatchAppStatus.CHECKING -> "Checking watch app…"
+        watch.status == WatchAppStatus.NOT_INSTALLED -> "Companion app not installed"
+        watch.status == WatchAppStatus.UP_TO_DATE -> "Up to date${watch.versionName?.let { " (v$it)" }.orEmpty()}"
+        else -> "Update available${watch.versionName?.let { " (installed v$it)" }.orEmpty()}"
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = watch.name,
+            style = OneUi.type.listPrimary,
+            color = c.onSurface
+        )
+        Text(
+            text = statusText,
+            style = OneUi.type.body,
+            color = if (watch.status == WatchAppStatus.UP_TO_DATE) c.positive else c.onSurfaceVariant
+        )
+        when (watch.status) {
+            WatchAppStatus.NOT_INSTALLED -> {
+                OneUiCapsuleButton(
+                    text = "Install on Watch",
+                    accentFilled = true,
+                    onClick = onInstall,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            WatchAppStatus.UPDATE_AVAILABLE -> {
+                OneUiCapsuleButton(
+                    text = "Update Watch App",
+                    enabled = updateState !is WatchUpdateState.Sending,
+                    accentFilled = true,
+                    onClick = onUpdate,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            else -> Unit
         }
     }
 }

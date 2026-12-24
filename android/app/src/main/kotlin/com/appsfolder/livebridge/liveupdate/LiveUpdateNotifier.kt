@@ -2,6 +2,7 @@ package com.appsfolder.livebridge.liveupdate
 
 import android.app.Notification
 import android.app.NotificationChannel
+import android.app.NotificationChannelGroup
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
@@ -27,6 +28,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
@@ -35,7 +37,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.appsfolder.livebridge.R
+import com.appsfolder.livebridge.wear.WearBridge
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -44,10 +48,6 @@ object LiveUpdateNotifier {
     const val CHANNEL_ID = "livebridge_promoted_updates"
     private const val TWO_GIS_PACKAGE = "ru.dublgis.dgismobile"
 
-    private val vpnDisconnectedStatePattern = Regex(
-        """\b(disconnected|not\s+connected|connection\s+lost|vpn\s+off|đã\s+ngắt|chưa\s+kết\s+nối|desconectado|getrennt)\b|отключ(?:ен|ена|ено|ены)\b""",
-        RegexOption.IGNORE_CASE
-    )
     private val activeVpnSourceKeys = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private const val VPN_TRANSPORT_GRACE_MS = 3_000L
 
@@ -166,7 +166,7 @@ object LiveUpdateNotifier {
     private val transparentActionIcon by lazy {
         IconCompat.createWithBitmap(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
     }
-    private val progressColor = Color.valueOf(15f / 255f, 118f / 255f, 110f / 255f, 1f).toArgb()
+    private val progressColor = 0xFF387AFF.toInt() // ONEUI-OK: LiveBridge One UI accent blue
     private val FINISHED_TRANSFER_REGEX = Regex(
         """\b(download(?:ed|s?\s+complete[d]?)|upload(?:ed|s?\s+complete[d]?)|transfer\s+complete[d]?|install(?:ed|ation\s+complete[d]?)|update[d]?\s+complete[d]?|finished|completed|done|failed|cancell?ed|aborted|disconnected)\b""",
         RegexOption.IGNORE_CASE
@@ -176,6 +176,8 @@ object LiveUpdateNotifier {
         RegexOption.IGNORE_CASE
     )
     private val animationHandler = NotificationProcessing.handler
+    @Volatile
+    private var lastAppContext: Context? = null
     private var channelSignature: String? = null
     private var channelsCheckedAt = 0L
 
@@ -196,6 +198,159 @@ object LiveUpdateNotifier {
     private val programmaticMirrorCancelDeadlines = mutableMapOf<Int, Long>()
     private var callMirrorGenerationCounter = 0L
     private var animationGenerationCounter = 0L
+    private val sourceChannelSoundCache = ConcurrentHashMap<String, SourceChannelSoundInfo>()
+
+    internal fun recordSourceChannelSound(
+        packageName: String,
+        channelId: String?,
+        channel: NotificationChannel?
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || channel == null) return
+        val pkgLower = packageName.trim().lowercase(Locale.ROOT)
+        if (pkgLower.isEmpty()) return
+        val key = "$pkgLower|${channelId?.trim().orEmpty()}"
+        val rawSound = channel.sound?.takeIf { it != Uri.EMPTY && it.toString().isNotBlank() }
+        val importance = channel.importance
+        val audible = importance >= NotificationManager.IMPORTANCE_DEFAULT && rawSound != null
+        val vibrating = importance >= NotificationManager.IMPORTANCE_DEFAULT && channel.shouldVibrate()
+        sourceChannelSoundCache[key] = SourceChannelSoundInfo(
+            soundUri = rawSound,
+            isAudible = audible,
+            hasVibration = vibrating
+        )
+    }
+
+    private fun ensurePerAppChannel(
+        context: Context,
+        packageName: String,
+        appName: String,
+        soundUri: Uri?,
+        vibrating: Boolean
+    ): String {
+        val defaultUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val effectiveSoundUri = soundUri?.takeIf { it != Uri.EMPTY && it.toString().isNotBlank() } ?: defaultUri
+        val channelId = PerAppSoundPolicy.channelId(packageName, effectiveSoundUri?.toString(), vibrating)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return channelId
+
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val groupName = NativeAppStrings.text(
+            context,
+            "Per-app sounds",
+            "Звуки приложений",
+            "Sonidos por app",
+            "App-Töne"
+        )
+        runCatching {
+            manager.createNotificationChannelGroup(
+                NotificationChannelGroup(PerAppSoundPolicy.CHANNEL_GROUP_ID, groupName)
+            )
+        }
+
+        val displayName = appName.trim().ifEmpty { packageName }
+        val descriptionText = NativeAppStrings.text(
+            context,
+            "Live updates from $displayName",
+            "Живые уведомления из $displayName",
+            "Actualizaciones en vivo de $displayName",
+            "Live-Updates von $displayName"
+        )
+        val lockscreenVisibility = mirrorChannelLockscreenVisibility(context)
+        val existing = manager.getNotificationChannel(channelId)
+        if (existing != null) {
+            val needsUpdate = existing.name?.toString() != displayName ||
+                existing.description != descriptionText ||
+                existing.lockscreenVisibility != lockscreenVisibility ||
+                existing.group != PerAppSoundPolicy.CHANNEL_GROUP_ID
+            if (needsUpdate) {
+                existing.name = displayName
+                existing.description = descriptionText
+                existing.lockscreenVisibility = lockscreenVisibility
+                existing.group = PerAppSoundPolicy.CHANNEL_GROUP_ID
+                runCatching { manager.createNotificationChannel(existing) }
+            }
+            return channelId
+        }
+
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val created = NotificationChannel(
+            channelId,
+            displayName,
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            group = PerAppSoundPolicy.CHANNEL_GROUP_ID
+            description = descriptionText
+            enableVibration(vibrating)
+            setSound(effectiveSoundUri, audioAttrs)
+            this.lockscreenVisibility = lockscreenVisibility
+        }
+        val createResult = runCatching { manager.createNotificationChannel(created) }
+        if (createResult.isFailure && effectiveSoundUri != defaultUri) {
+            created.setSound(defaultUri, audioAttrs)
+            runCatching { manager.createNotificationChannel(created) }
+        }
+
+        // Remove obsolete channel revisions for this package so Android Settings stays clean.
+        val pkgPrefix = PerAppSoundPolicy.channelPrefixForPackage(packageName)
+        runCatching {
+            manager.notificationChannels
+                .filter { it.id.startsWith(pkgPrefix) && it.id != channelId }
+                .forEach { old -> runCatching { manager.deleteNotificationChannel(old.id) } }
+        }
+        return channelId
+    }
+
+    private fun resolveEffectiveMirrorChannel(
+        context: Context,
+        sbn: StatusBarNotification,
+        appName: String,
+        mirrorChannel: MirrorNotificationChannel,
+        appPresentationOverride: AppPresentationOverride,
+        perAppSoundEnabled: Boolean,
+        globalSoundEnabled: Boolean,
+        globalVibrationEnabled: Boolean
+    ): ResolvedMirrorChannel {
+        val pkgLower = sbn.packageName.trim().lowercase(Locale.ROOT)
+        val sourceChannelId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            sbn.notification.channelId?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val sourceInfo = sourceChannelSoundCache["$pkgLower|$sourceChannelId"]
+        val decision = PerAppSoundPolicy.resolve(
+            override = appPresentationOverride,
+            isCallChannel = mirrorChannel == MirrorNotificationChannel.CALLS,
+            perAppSoundEnabled = perAppSoundEnabled,
+            globalSoundEnabled = globalSoundEnabled,
+            globalVibrationEnabled = globalVibrationEnabled,
+            hasSourceSoundInfo = sourceInfo != null,
+            sourceIsAudible = sourceInfo?.isAudible == true,
+            sourceHasVibration = sourceInfo?.hasVibration == true,
+            sourceSoundUri = sourceInfo?.soundUri?.toString()
+        )
+        if (decision.usePerAppChannel) {
+            val uri = decision.soundUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            val perAppId = ensurePerAppChannel(
+                context = context,
+                packageName = sbn.packageName,
+                appName = appName,
+                soundUri = uri,
+                vibrating = decision.vibrating
+            )
+            return ResolvedMirrorChannel(
+                channelId = perAppId,
+                audible = decision.audible,
+                vibrating = decision.vibrating
+            )
+        }
+        return ResolvedMirrorChannel(
+            channelId = mirrorChannel.id(decision.audible, decision.vibrating),
+            audible = decision.audible,
+            vibrating = decision.vibrating
+        )
+    }
 
     @Synchronized
     fun ensureChannel(context: Context) {
@@ -320,7 +475,8 @@ object LiveUpdateNotifier {
                     ?: return@runCatching emptyList()
             notificationManager.activeNotifications
                 .filter {
-                    MirrorNotificationChannel.CALLS.matches(it.notification.channelId)
+                    MirrorNotificationChannel.CALLS.matches(it.notification.channelId) ||
+                        it.notification.category == Notification.CATEGORY_CALL
                 }
                 .map { it.id }
         }.getOrDefault(emptyList())
@@ -498,17 +654,7 @@ object LiveUpdateNotifier {
                 )
                 return mirroredResult()
             }
-            val isVpnSmartCandidate = prefs.getSmartVpnEnabled() &&
-                    (isLikelyVpnPackage(sbn.packageName.lowercase(Locale.ROOT), parserDictionary) ||
-                        parserDictionary.vpnContextPattern.containsMatchIn(sourceText))
-            if (!passesBaseFilters(
-                    prefs = prefs,
-                    sbn = sbn,
-                    parserDictionary = parserDictionary,
-                    mediaPlaybackSmartEnabled = mediaPlaybackSmartEnabled,
-                    skipPackageAllowlist = isVpnSmartCandidate
-                )
-            ) {
+            if (!passesBaseFilters(prefs, sbn, parserDictionary, mediaPlaybackSmartEnabled)) {
                 val staleAggregateIds = synchronized(stateLock) {
                     clearAggregateTrackingForSbnKeyLocked(sbn.key)
                 }
@@ -792,9 +938,7 @@ object LiveUpdateNotifier {
                 }
 
                 smartMatch != null -> {
-                    if (smartRuleIdFromAggregateKey(smartMatch.aggregateKey) != "vpn" &&
-                        isUserDismissedMirror(smartMatch.aggregateKey)
-                    ) {
+                    if (isUserDismissedMirror(smartMatch.aggregateKey)) {
                         return notMirroredResult()
                     }
                     val routeState = synchronized(stateLock) {
@@ -1451,7 +1595,11 @@ object LiveUpdateNotifier {
         ) {
             return
         }
-        if (ConverterPrefs(context).getPreventMirrorDismissEnabled()) {
+        val isActiveVpnMirror = MirrorNotificationChannel.NETWORK_CONNECTIONS.matches(sbn.notification.channelId) &&
+            activeVpnSourceKeys.isNotEmpty() &&
+            hasActiveVpnTransport(context)
+        if (ConverterPrefs(context).getPreventMirrorDismissEnabled() || isActiveVpnMirror) {
+            LiveUpdateNotificationListenerService.requestImmediateRepost()
             return
         }
 
@@ -1472,6 +1620,26 @@ object LiveUpdateNotifier {
             smartAnimationStates.remove(mirrorKey)
             otpAnimationGenerations.remove(mirrorKey)
         }
+    }
+
+    fun dismissFromWatch(context: Context, notificationId: Int) {
+        synchronized(stateLock) {
+            val mirrorKey = mirrorKeysByNotificationId.remove(notificationId)
+            if (mirrorKey != null) {
+                userDismissedMirrorKeys.add(mirrorKey)
+                val sourceKeys = aggregateStates[mirrorKey]?.activeSbnKeys
+                    ?: otpAggregateStates[mirrorKey]?.activeSbnKeys ?: setOf(mirrorKey)
+                sourceKeys.forEach { sourceContentRevisions.dismissed(it, setOf(mirrorKey)) }
+                callMirrorStates.remove(mirrorKey)
+                smartAnimationGenerations.remove(mirrorKey)
+                smartAnimationStates.remove(mirrorKey)
+                otpAnimationGenerations.remove(mirrorKey)
+            }
+            programmaticMirrorCancelDeadlines[notificationId] =
+                SystemClock.elapsedRealtime() + PROGRAMMATIC_MIRROR_CANCEL_GRACE_MS
+        }
+        NotificationManagerCompat.from(context).cancel(notificationId)
+        WearBridge.cancelLiveUpdate(context, notificationId)
     }
 
     fun handleMirroredContentTap(context: Context, sourceKey: String) {
@@ -1516,8 +1684,10 @@ object LiveUpdateNotifier {
 
     private fun isMirrorNotificationChannel(channelId: String?): Boolean {
         val normalized = channelId?.trim().orEmpty()
-        return normalized.isNotEmpty() &&
+        return normalized.isNotEmpty() && (
+            PerAppSoundPolicy.isPerAppChannelId(normalized) ||
                 MirrorNotificationChannel.entries.any { it.matches(normalized) }
+        )
     }
 
     private fun mirrorChannelForSmartRule(ruleId: String?): MirrorNotificationChannel {
@@ -1687,8 +1857,7 @@ object LiveUpdateNotifier {
         prefs: ConverterPrefs,
         sbn: StatusBarNotification,
         parserDictionary: LiveParserDictionary,
-        mediaPlaybackSmartEnabled: Boolean,
-        skipPackageAllowlist: Boolean = false
+        mediaPlaybackSmartEnabled: Boolean
     ): Boolean {
         val source = sbn.notification
 
@@ -1703,7 +1872,7 @@ object LiveUpdateNotifier {
             return false
         }
 
-        return skipPackageAllowlist || prefs.isPackageAllowed(sbn.packageName)
+        return prefs.isPackageAllowed(sbn.packageName)
     }
 
     private fun passesCoreFilters(
@@ -1912,7 +2081,19 @@ object LiveUpdateNotifier {
         val hideLockscreenContent = runtimePrefs.getHideLockscreenContentEnabled()
         val convertedNotificationSound =
             runtimePrefs.getConvertedNotificationSoundEnabled()
+        val perAppNotificationSound =
+            runtimePrefs.getPerAppNotificationSoundEnabled()
         val convertedNotificationVibration = runtimePrefs.getConvertedNotificationVibrationEnabled()
+        val effectiveChannel = resolveEffectiveMirrorChannel(
+            context = context,
+            sbn = sbn,
+            appName = appName,
+            mirrorChannel = mirrorChannel,
+            appPresentationOverride = appPresentationOverride,
+            perAppSoundEnabled = perAppNotificationSound,
+            globalSoundEnabled = convertedNotificationSound,
+            globalVibrationEnabled = convertedNotificationVibration
+        )
         val visibility = when {
             preferMediaControls &&
                     !runtimePrefs.getSmartMediaPlaybackShowOnLockScreen() ->
@@ -1949,11 +2130,9 @@ object LiveUpdateNotifier {
             null
         }
 
-        val resolvedColor = if (source.color != Notification.COLOR_DEFAULT) {
-            source.color
-        } else {
-            progressColor
-        }
+        // Always use LiveBridge's One UI accent blue (#387AFF) so mirrored pills (e.g. Play Store's
+        // #01875F green source.color) consistently match the app's blue accent instead of teal/green.
+        val resolvedColor = progressColor
         val combinedStatusText = "$contentTitle $contentText ${smartShortTextOverride.orEmpty()}"
         val isProgressComplete = hasProgress && (
             (determinateProgressPercent != null && determinateProgressPercent >= 100) ||
@@ -1967,7 +2146,7 @@ object LiveUpdateNotifier {
 
         val builder = NotificationCompat.Builder(
             context,
-            mirrorChannel.id(convertedNotificationSound, convertedNotificationVibration)
+            effectiveChannel.channelId
         )
             .setContentTitle(if (contentTitle == "Live update in progress") NativeAppStrings.text(context, contentTitle, contentTitle, "Actualización en curso", "Live Update läuft") else contentTitle)
             .setContentText(if (contentText == "Live update in progress") NativeAppStrings.text(context, contentText, contentText, "Actualización en curso", "Live Update läuft") else contentText)
@@ -2003,12 +2182,12 @@ object LiveUpdateNotifier {
             builder.setTimeoutAfter(25_000L)
         }
 
-        if (!convertedNotificationSound && !convertedNotificationVibration) {
+        if (!effectiveChannel.audible && !effectiveChannel.vibrating) {
             builder.setSilent(true).setDefaults(0)
         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             builder.setDefaults(
-                (if (convertedNotificationSound) Notification.DEFAULT_SOUND else 0) or
-                    (if (convertedNotificationVibration) Notification.DEFAULT_VIBRATE else 0)
+                (if (effectiveChannel.audible) Notification.DEFAULT_SOUND else 0) or
+                    (if (effectiveChannel.vibrating) Notification.DEFAULT_VIBRATE else 0)
             )
         }
 
@@ -2056,8 +2235,51 @@ object LiveUpdateNotifier {
                     appSmallIcon ?: sourceSmallIcon
                 }
         }
-        applySmallIcon(context, builder, preferredSmallIcon)
-        preferredLargeIcon?.let(builder::setLargeIcon)
+        val isSamsung = DeviceProps.isSamsung()
+        if (isSamsung) {
+            // On Samsung One UI, android.showSmallIcon=true replaces LiveBridge's app launcher
+            // icon on the left with smallIcon. Using the full-color source/app bitmap (e.g.
+            // Weather sun, Wireless debugging gear, Play Store icon) as smallIcon + cardIcon +
+            // nowbarIcon places that exact icon on the LEFT, while chipIcon preserves the crisp
+            // monochrome icon in the status bar pill.
+            val leftBitmap = if (preferMediaControls) {
+                resolveAppLargeIconBitmap(context, sbn.packageName)
+            } else {
+                preferredLargeIcon
+            }
+            val leftSmallIcon = leftBitmap?.let(IconCompat::createWithBitmap) ?: preferredSmallIcon
+            applySmallIcon(context, builder, leftSmallIcon)
+
+            val rightContentIcon = if (preferMediaControls) {
+                largeIconOverride
+            } else if (shouldTryNavigationArrowIcon && leftBitmap !== navigationDrawable?.bitmap) {
+                navigationDrawable?.bitmap
+            } else {
+                null
+            }
+            rightContentIcon?.let(builder::setLargeIcon)
+
+            val chipIcon = runCatching {
+                (preferredSmallIcon ?: IconCompat.createWithResource(context, R.drawable.ic_stat_liveupdate))
+                    .toIcon(context)
+            }.getOrNull()
+            val cardBitmapIcon = leftBitmap?.let { android.graphics.drawable.Icon.createWithBitmap(it) }
+
+            builder.addExtras(
+                android.os.Bundle().apply {
+                    putBoolean("android.showSmallIcon", true)
+                    putInt("android.ongoingActivityNoti.chipBgColor", resolvedColor)
+                    chipIcon?.let { putParcelable("android.ongoingActivityNoti.chipIcon", it) }
+                    cardBitmapIcon?.let {
+                        putParcelable("android.ongoingActivityNoti.cardIcon", it)
+                        putParcelable("android.ongoingActivityNoti.nowbarIcon", it)
+                    }
+                }
+            )
+        } else {
+            applySmallIcon(context, builder, preferredSmallIcon)
+            preferredLargeIcon?.let(builder::setLargeIcon)
+        }
 
         if (requestPromoted) {
             builder.setRequestPromotedOngoing(true)
@@ -2067,28 +2289,22 @@ object LiveUpdateNotifier {
             builder.addAction(buildCopyOtpAction(context, sbn, otpOverride.code))
         }
 
-        source.contentIntent?.let { sourceContentIntent ->
-            val proxyIntent = Intent(context, MirrorContentIntentReceiver::class.java)
-                .putExtra(MirrorContentIntentReceiver.EXTRA_SOURCE_KEY, sbn.key)
-                .putExtra(
-                    MirrorContentIntentReceiver.EXTRA_SOURCE_CONTENT_INTENT,
-                    sourceContentIntent
+        // Attach the source notification's PendingIntent directly (no BroadcastReceiver trampoline,
+        // which Android 12+/16+ BAL restrictions silently block). Fall back to launching the
+        // source app if the notification had no contentIntent.
+        val tapIntent = source.contentIntent ?: runCatching {
+            context.packageManager.getLaunchIntentForPackage(sbn.packageName)?.let { launch ->
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                PendingIntent.getActivity(
+                    context,
+                    mirrorIdForKey(sbn.key),
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-            val proxyPendingIntent = PendingIntent.getBroadcast(
-                context,
-                mirrorIdForKey(sbn.key),
-                proxyIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            builder.setContentIntent(proxyPendingIntent)
-        }
-        val sourceHasReplyAction = source.actions?.any { hasRemoteInput(it) && it.actionIntent != null } == true
-        if (sourceHasReplyAction) {
-            ReplySessionRegistry.record(sbn.key, mirrorIdForKey(sbn.key), sbn)
-        } else {
-            ReplySessionRegistry.remove(sbn.key)
-        }
-        if (preferMediaControls || callMirrorActive || sourceHasReplyAction || smartRuleId == "vpn") {
+            }
+        }.getOrNull()
+        tapIntent?.let(builder::setContentIntent)
+        if (preferMediaControls || callMirrorActive || smartRuleId == "vpn") {
             copySourceActions(
                 context = context,
                 source = source,
@@ -2100,8 +2316,7 @@ object LiveUpdateNotifier {
                 },
                 preferMediaControls = preferMediaControls,
                 mediaPlaybackIsPlaying = mediaPlaybackIsPlaying,
-                useMediaActionSymbols = useMediaActionSymbols,
-                sbn = sbn
+                useMediaActionSymbols = useMediaActionSymbols
             )
         }
 
@@ -2249,10 +2464,13 @@ object LiveUpdateNotifier {
             val localOnly = WearOsLiveUpdatesPolicy.isLocalOnly(
                 Build.VERSION.SDK_INT, prefs.getWearOsLiveUpdatesEnabled()
             )
+            if (localOnly) {
+                WearBridge.clearAll(context)
+            }
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             // Update existing mirrors too, including those whose originals were removed.
             for (sbn in manager.activeNotifications) {
-                if (!MirrorNotificationChannel.entries.any { it.matches(sbn.notification.channelId) }) continue
+                if (!isMirrorNotificationChannel(sbn.notification.channelId)) continue
                 val notification = sbn.notification
                 if ((notification.flags and Notification.FLAG_LOCAL_ONLY != 0) == localOnly) continue
                 applyWearOsBridging(notification, prefs)
@@ -2410,14 +2628,8 @@ object LiveUpdateNotifier {
             if (rule.id == "vpn" && !vpnEnabled) {
                 continue
             }
-            if (rule.id == "vpn") {
-                val vpnStatusText = listOfNotNull(
-                    source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-                    source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-                ).joinToString(" ")
-                if (vpnStatusText.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(vpnStatusText)) {
-                    continue
-                }
+            if (rule.id == "vpn" && !hasVpnSpeedPattern(combinedText, parserDictionary)) {
+                continue
             }
             if (!rule.isRelevant(packageLower, combinedText)) {
                 continue
@@ -2557,38 +2769,21 @@ object LiveUpdateNotifier {
         source: Notification,
         parserDictionary: LiveParserDictionary
     ): SmartStageMatch? {
-        val combinedText = collectVpnDetectionText(
+        val combinedText = collectNotificationText(
             notification = source,
             fallbackTitle = packageNameLower,
             includeRemoteViewTexts = true
         )
-        val statusTextOnly = listOfNotNull(
-            source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-            source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-        ).joinToString(" ")
-        if (statusTextOnly.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(statusTextOnly)) {
+        if (combinedText.isBlank()) {
+            return null
+        }
+        if (!hasVpnSpeedPattern(combinedText, parserDictionary)) {
             return null
         }
 
         val likelyVpnPackage = isLikelyVpnPackage(packageNameLower, parserDictionary)
-        if (likelyVpnPackage) {
-            return SmartStageMatch(
-                aggregateKey = "$packageNameLower:vpn:vpn",
-                stageValue = 1,
-                maxStage = 1,
-                compactOrderCode = null,
-                keepHighestStage = false
-            )
-        }
-        val hasVpnContext = combinedText.isNotBlank() &&
-            parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
-        val hasSpeed = combinedText.isNotBlank() && hasVpnSpeedPattern(combinedText, parserDictionary)
-        if (!hasVpnContext && !hasSpeed) {
-            return null
-        }
-        // Only require FLAG_ONGOING_EVENT for unknown packages to keep non-VPN promos out.
-        val isOngoing = (source.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        if (!isOngoing && !hasSpeed) {
+        val hasVpnContext = parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
+        if (!likelyVpnPackage && !hasVpnContext) {
             return null
         }
 
@@ -4304,8 +4499,7 @@ object LiveUpdateNotifier {
         maxActions: Int,
         preferMediaControls: Boolean = false,
         mediaPlaybackIsPlaying: Boolean? = null,
-        useMediaActionSymbols: Boolean = false,
-        sbn: StatusBarNotification? = null
+        useMediaActionSymbols: Boolean = false
     ) {
         val actions = source.actions ?: return
         if (actions.isEmpty()) {
@@ -4348,14 +4542,9 @@ object LiveUpdateNotifier {
             )
             .take(safeMaxActions)
             .forEach { (_, frameworkAction) ->
-                val compatAction = if (sbn != null && hasRemoteInput(frameworkAction) && !frameworkAction.remoteInputs.isNullOrEmpty()) {
-                    toReplyProxyCompatAction(context, sbn, frameworkAction)
-                        ?: toCompatAction(context, frameworkAction)
-                } else {
-                    toCompatAction(context, frameworkAction)
-                } ?: return@forEach
-                builder.addAction(compatAction)
-            }
+            val compatAction = toCompatAction(context, frameworkAction) ?: return@forEach
+            builder.addAction(compatAction)
+        }
     }
 
     private fun hasRemoteInput(action: Notification.Action): Boolean {
@@ -4924,20 +5113,6 @@ object LiveUpdateNotifier {
         if (combinedText.isBlank()) {
             return false
         }
-        val statusTextOnly = listOfNotNull(
-            source.extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString(),
-            source.extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-        ).joinToString(" ")
-        if (statusTextOnly.isNotBlank() && vpnDisconnectedStatePattern.containsMatchIn(statusTextOnly)) {
-            val likelyVpnPackage = isLikelyVpnPackage(packageLower, parserDictionary)
-            val hasVpnContext = parserDictionary.vpnContextPattern.containsMatchIn(combinedText)
-            return likelyVpnPackage || hasVpnContext
-        }
-        // Do not suppress ongoing VPN status notifications even when the app omits speed figures.
-        val isOngoing = (source.flags and Notification.FLAG_ONGOING_EVENT) != 0
-        if (isOngoing) {
-            return false
-        }
         if (hasVpnSpeedPattern(combinedText, parserDictionary)) {
             return false
         }
@@ -5001,12 +5176,39 @@ object LiveUpdateNotifier {
         notification: Notification,
         mirrorKey: String
     ) {
+        lastAppContext = context.applicationContext
         val prefs = ConverterPrefs(context)
         if (!prefs.getConverterEnabled() ||
             (prefs.getSyncDndEnabled() && isDoNotDisturbActive(context))) return
         if (isUserDismissedMirror(mirrorKey)) return
         applyWearOsBridging(notification, prefs)
         manager.notify(notificationId, notification)
+        // Bridge active mirrored Live Update to the Wear OS companion receiver when enabled.
+        val extras = notification.extras
+        val wearTitle = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val wearText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val wearSubText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty()
+        val wearChip = extras.getCharSequence("android.shortCriticalText")?.toString().orEmpty()
+        val wearProgressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0)
+        val wearProgress = if (wearProgressMax > 0) extras.getInt(Notification.EXTRA_PROGRESS, -1) else -1
+        val wearIndeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        val wearIconBitmap = runCatching {
+            val small = notification.smallIcon
+            if (small != null) iconToBitmap(context, small) else null
+        }.getOrNull()
+        WearBridge.publishLiveUpdate(
+            context = context,
+            id = notificationId,
+            title = wearTitle,
+            text = wearText,
+            subText = wearSubText,
+            chipText = wearChip.ifBlank { wearTitle },
+            accentColor = if (notification.color != Notification.COLOR_DEFAULT) notification.color else progressColor,
+            progress = wearProgress,
+            progressMax = wearProgressMax,
+            indeterminate = wearIndeterminate,
+            iconBitmap = wearIconBitmap
+        )
         // Disabling can race with background construction; never leave a late mirror behind.
         if (!prefs.getConverterEnabled() || isUserDismissedMirror(mirrorKey)) {
             cancelMirroredNotification(manager, notificationId)
@@ -5034,6 +5236,7 @@ object LiveUpdateNotifier {
             }
         }
         manager.cancel(notificationId)
+        lastAppContext?.let { WearBridge.cancelLiveUpdate(it, notificationId) }
     }
 
     private fun consumeProgrammaticMirrorCancelLocked(
@@ -5297,6 +5500,18 @@ object LiveUpdateNotifier {
         val description: String
     )
 
+    private data class SourceChannelSoundInfo(
+        val soundUri: Uri?,
+        val isAudible: Boolean,
+        val hasVibration: Boolean
+    )
+
+    private data class ResolvedMirrorChannel(
+        val channelId: String,
+        val audible: Boolean,
+        val vibrating: Boolean
+    )
+
     private data class BitmapContrastStats(
         val isNearlyWhite: Boolean,
         val visibleRatio: Float
@@ -5389,156 +5604,6 @@ object LiveUpdateNotifier {
         val code: String,
         val aggregateKey: String
     )
-
-    private fun toReplyProxyCompatAction(
-        context: Context,
-        sbn: StatusBarNotification,
-        frameworkAction: Notification.Action
-    ): NotificationCompat.Action? {
-        val originalIntent = frameworkAction.actionIntent ?: return null
-        val remoteInputs = frameworkAction.remoteInputs ?: return null
-        val primaryRemoteInput = remoteInputs.firstOrNull() ?: return null
-        val mirrorKey = sbn.key
-        val mirrorNotificationId = mirrorIdForKey(mirrorKey)
-        val proxyIntent = buildReplyEditorIntent(
-            context = context,
-            sbn = sbn,
-            originalIntent = originalIntent,
-            resultKey = primaryRemoteInput.resultKey,
-            replyLabel = frameworkAction.title?.toString(),
-            replyHint = primaryRemoteInput.label?.toString(),
-            mirrorNotificationId = mirrorNotificationId
-        )
-        val proxyPendingIntent = PendingIntent.getActivity(
-            context,
-            (mirrorKey + primaryRemoteInput.resultKey).hashCode(),
-            proxyIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        )
-        return try {
-            val copied = NotificationCompat.Action.Builder.fromAndroidAction(frameworkAction).build()
-            val actionBuilder = NotificationCompat.Action.Builder(
-                transparentActionIcon,
-                frameworkAction.title ?: NativeAppStrings.text(context, "Reply", "Ответить", "Responder", "Antworten", "Yanıtla", "Trả lời"),
-                proxyPendingIntent
-            )
-                .addExtras(copied.extras)
-                .setAllowGeneratedReplies(copied.allowGeneratedReplies)
-                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
-                .setShowsUserInterface(true)
-                .setContextual(copied.isContextual)
-                .setAuthenticationRequired(copied.isAuthenticationRequired)
-            (copied.remoteInputs.orEmpty().asList() + copied.dataOnlyRemoteInputs.orEmpty().asList())
-                .distinctBy { it.resultKey }
-                .forEach(actionBuilder::addRemoteInput)
-            actionBuilder.build()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to build proxy reply action for mirrorKey=$mirrorKey", e)
-            null
-        }
-    }
-
-    private fun buildReplyEditorIntent(
-        context: Context,
-        sbn: StatusBarNotification,
-        originalIntent: PendingIntent,
-        resultKey: String,
-        replyLabel: String?,
-        replyHint: String?,
-        mirrorNotificationId: Int
-    ): Intent {
-        val source = sbn.notification
-        val mirrorKey = sbn.key
-        val extras = source.extras
-        val conversationTitle = (
-            extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
-                ?: extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-            )?.takeIf { it.isNotBlank() }
-        val latestMessageText = extras?.getCharSequence(Notification.EXTRA_TEXT)
-            ?.toString()?.takeIf { it.isNotBlank() }?.take(200)
-        val replyAccentColor = source.color.takeIf { it != Notification.COLOR_DEFAULT }
-        return Intent(context, ReplyInputActivity::class.java).apply {
-            action = ReplyProxyService.ACTION_PROXY_REPLY
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(ReplyProxyService.EXTRA_ORIGINAL_PENDING_INTENT, originalIntent)
-            putExtra(ReplyProxyService.EXTRA_MIRROR_KEY, mirrorKey)
-            putExtra(ReplyProxyService.EXTRA_RESULT_KEY, resultKey)
-            putExtra(ReplyProxyService.EXTRA_THREAD_KEY, mirrorKey)
-            putExtra(ReplyProxyService.EXTRA_MIRROR_NOTIFICATION_ID, mirrorNotificationId)
-            putExtra(ReplyProxyService.EXTRA_SOURCE_KEY, mirrorKey)
-            putExtra(ReplyProxyService.EXTRA_REPLY_LABEL, replyLabel)
-            putExtra(ReplyProxyService.EXTRA_REPLY_HINT, replyHint)
-            putExtra(ReplyProxyService.EXTRA_REPLY_CONVERSATION, conversationTitle)
-            putExtra(ReplyProxyService.EXTRA_REPLY_CONTEXT_TEXT, latestMessageText)
-            putExtra(ReplyProxyService.EXTRA_REPLY_SOURCE_PACKAGE, sbn.packageName)
-            if (replyAccentColor != null) {
-                putExtra(ReplyProxyService.EXTRA_REPLY_ACCENT_COLOR, replyAccentColor)
-            }
-        }
-    }
-
-    internal fun isMirrorPosted(context: Context, mirrorKey: String): Boolean {
-        if (mirrorKey.isBlank()) return false
-        val expectedId = mirrorIdForKey(mirrorKey)
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            ?: return ReplySessionRegistry.get(mirrorKey) != null
-        return try {
-            manager.activeNotifications.any { it.id == expectedId }
-        } catch (_: Exception) {
-            ReplySessionRegistry.get(mirrorKey) != null
-        }
-    }
-
-    internal fun replyableMirrorKeys(context: Context): List<String> {
-        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        val activeIds = try {
-            manager?.activeNotifications?.map { it.id }?.toSet()
-        } catch (_: Exception) {
-            null
-        }
-        return ReplySessionRegistry.allNewestFirst()
-            .filter { entry ->
-                val posted = activeIds == null || entry.notificationId in activeIds
-                if (!posted) {
-                    ReplySessionRegistry.remove(entry.mirrorKey)
-                }
-                posted
-            }
-            .map { it.mirrorKey }
-    }
-
-    internal fun replyEditorIntent(context: Context, mirrorKey: String): Intent? {
-        val entry = ReplySessionRegistry.get(mirrorKey) ?: return null
-        val source = entry.sbn.notification
-        val replyAction = source.actions?.firstOrNull { action ->
-            !action.remoteInputs.isNullOrEmpty() && action.actionIntent != null
-        } ?: return null
-        val remoteInput = replyAction.remoteInputs!!.first()
-        val originalIntent = replyAction.actionIntent ?: return null
-        return buildReplyEditorIntent(
-            context = context,
-            sbn = entry.sbn,
-            originalIntent = originalIntent,
-            resultKey = remoteInput.resultKey,
-            replyLabel = replyAction.title?.toString(),
-            replyHint = remoteInput.label?.toString(),
-            mirrorNotificationId = entry.notificationId
-        )
-    }
-
-    fun cancelMirroredForReply(context: Context, mirrorKey: String) {
-        if (mirrorKey.isBlank()) return
-        val notificationId = mirrorIdForKey(mirrorKey)
-        val sourceKey = ReplySessionRegistry.get(mirrorKey)?.sbn?.key ?: mirrorKey
-        ReplySessionRegistry.remove(mirrorKey)
-        val manager = NotificationManagerCompat.from(context)
-        cancelMirroredNotification(manager, notificationId)
-        LiveUpdateNotificationListenerService.requestCancelSourceNotification(
-            sourceKey = sourceKey,
-            mirrorKey = mirrorKey,
-            mirrorNotificationId = notificationId
-        )
-    }
 
     private data class OtpCandidate(
         val code: String,

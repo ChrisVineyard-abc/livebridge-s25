@@ -184,6 +184,14 @@ class ConverterPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_CONVERTED_NOTIFICATION_SOUND_ENABLED, value).apply()
     }
 
+    fun getPerAppNotificationSoundEnabled(): Boolean {
+        return prefs.getBoolean(KEY_PER_APP_NOTIFICATION_SOUND_ENABLED, false)
+    }
+
+    fun setPerAppNotificationSoundEnabled(value: Boolean) {
+        prefs.edit().putBoolean(KEY_PER_APP_NOTIFICATION_SOUND_ENABLED, value).apply()
+    }
+
     fun getConvertedNotificationVibrationEnabled(): Boolean =
         prefs.getBoolean(KEY_CONVERTED_NOTIFICATION_VIBRATION_ENABLED, false)
 
@@ -272,6 +280,20 @@ class ConverterPrefs(context: Context) {
 
     fun setKeepAliveForegroundEnabled(value: Boolean) {
         prefs.edit().putBoolean(KEY_KEEP_ALIVE_FOREGROUND_ENABLED, value).apply()
+    }
+
+    fun getSnoozedPollIntervalMs(): Long {
+        return prefs.getLong(KEY_SNOOZED_POLL_INTERVAL_MS, DEFAULT_SNOOZED_POLL_INTERVAL_MS)
+            .coerceIn(MIN_SNOOZED_POLL_INTERVAL_MS, MAX_SNOOZED_POLL_INTERVAL_MS)
+    }
+
+    fun setSnoozedPollIntervalMs(value: Long) {
+        prefs.edit()
+            .putLong(
+                KEY_SNOOZED_POLL_INTERVAL_MS,
+                value.coerceIn(MIN_SNOOZED_POLL_INTERVAL_MS, MAX_SNOOZED_POLL_INTERVAL_MS)
+            )
+            .apply()
     }
 
     fun setNetworkSpeedEnabled(value: Boolean) {
@@ -1028,11 +1050,13 @@ class ConverterPrefs(context: Context) {
         return JSONObject()
             .put("converter_enabled", getConverterEnabled())
             .put("keep_alive_foreground_enabled", getKeepAliveForegroundEnabled())
+            .put("snoozed_poll_interval_ms", getSnoozedPollIntervalMs())
             .put("hide_from_recents_enabled", getHideFromRecentsEnabled())
             .put("spring_transitions_enabled", getSpringTransitionsEnabled())
             .put("prevent_mirror_dismiss_enabled", getPreventMirrorDismissEnabled())
             .put("hide_lockscreen_content_enabled", getHideLockscreenContentEnabled())
             .put("converted_notification_sound_enabled", getConvertedNotificationSoundEnabled())
+            .put("per_app_notification_sound_enabled", getPerAppNotificationSoundEnabled())
             .put("converted_notification_vibration_enabled", getConvertedNotificationVibrationEnabled())
             .put("hints_disabled", getHintsDisabled())
             .put("conversion_log_enabled", getConversionLogEnabled())
@@ -1150,12 +1174,15 @@ class ConverterPrefs(context: Context) {
     private fun applySettingsJson(settings: JSONObject) {
         bool(settings, "converter_enabled")?.let(::setConverterEnabled)
         bool(settings, "keep_alive_foreground_enabled")?.let(::setKeepAliveForegroundEnabled)
+        long(settings, "snoozed_poll_interval_ms")?.let(::setSnoozedPollIntervalMs)
         bool(settings, "hide_from_recents_enabled")?.let(::setHideFromRecentsEnabled)
         bool(settings, "spring_transitions_enabled")?.let(::setSpringTransitionsEnabled)
         bool(settings, "prevent_mirror_dismiss_enabled")?.let(::setPreventMirrorDismissEnabled)
         bool(settings, "hide_lockscreen_content_enabled")?.let(::setHideLockscreenContentEnabled)
         bool(settings, "converted_notification_sound_enabled")
             ?.let(::setConvertedNotificationSoundEnabled)
+        bool(settings, "per_app_notification_sound_enabled")
+            ?.let(::setPerAppNotificationSoundEnabled)
         bool(settings, "converted_notification_vibration_enabled")
             ?.let(::setConvertedNotificationVibrationEnabled)
         bool(settings, "hints_disabled")?.let(::setHintsDisabled)
@@ -1428,6 +1455,8 @@ class ConverterPrefs(context: Context) {
             "hide_lockscreen_content_enabled"
         private const val KEY_CONVERTED_NOTIFICATION_SOUND_ENABLED =
             "converted_notification_sound_enabled"
+        private const val KEY_PER_APP_NOTIFICATION_SOUND_ENABLED =
+            "per_app_notification_sound_enabled"
         private const val KEY_CONVERTED_NOTIFICATION_VIBRATION_ENABLED =
             "converted_notification_vibration_enabled"
         private const val KEY_HINTS_DISABLED = "hints_disabled"
@@ -1583,6 +1612,10 @@ class ConverterPrefs(context: Context) {
             "parser_dictionary_tr_override"
 
         private const val KEY_PACKAGE_FILTER_LEGACY = "package_filter"
+        private const val KEY_SNOOZED_POLL_INTERVAL_MS = "snoozed_poll_interval_ms"
+        const val MIN_SNOOZED_POLL_INTERVAL_MS = 100L
+        const val MAX_SNOOZED_POLL_INTERVAL_MS = 5_000L
+        const val DEFAULT_SNOOZED_POLL_INTERVAL_MS = 1_200L
         private const val MIN_AOSP_CUTTING_LENGTH = 7
         private const val MAX_AOSP_CUTTING_LENGTH = 12
         private const val DEFAULT_AOSP_CUTTING_LENGTH = 7

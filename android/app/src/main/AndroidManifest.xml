@@ -96,6 +96,20 @@
             android:permission="android.permission.BIND_JOB_SERVICE"
         />
 
+        <service
+            android:name=".wear.PhoneWearDismissListenerService"
+            android:exported="true"
+        >
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:host="*"
+                    android:pathPrefix="/livebridge/live_dismiss_from_watch"
+                    android:scheme="wear"
+                />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".liveupdate.OtpCopyReceiver"
             android:exported="false"
@@ -109,30 +123,6 @@
         <receiver
             android:name=".liveupdate.BudsAncActionReceiver"
             android:exported="false"
-        />
-
-        <receiver
-            android:name=".liveupdate.ReplyInterceptReceiver"
-            android:exported="false"
-        />
-
-        <receiver
-            android:name=".liveupdate.ReplyProxyReceiver"
-            android:exported="false"
-        />
-
-        <service
-            android:name=".liveupdate.ReplyProxyService"
-            android:exported="false"
-        />
-
-        <activity
-            android:name=".liveupdate.ReplyInputActivity"
-            android:excludeFromRecents="true"
-            android:exported="false"
-            android:launchMode="singleTop"
-            android:theme="@style/ReplyInputTheme"
-            android:windowSoftInputMode="adjustResize|stateVisible"
         />
 
         <provider

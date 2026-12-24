@@ -6,17 +6,28 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import android.graphics.RectF
+import android.graphics.drawable.Icon
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.View
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.appsfolder.livebridge.R
+import com.appsfolder.livebridge.wear.WearBridge
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
@@ -230,6 +241,65 @@ object ChargingLiveMonitor {
         return watts.takeIf { it in 1.0..150.0 }
     }
 
+    private fun renderChargingBadgeBitmap(
+        context: Context,
+        iconRes: Int,
+        bgColor: Int
+    ): Bitmap? {
+        return runCatching {
+            val size = 96
+            val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = bgColor
+                style = Paint.Style.FILL
+            }
+            val radius = size * 0.33f
+            canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), radius, radius, paint)
+
+            val drawable = ContextCompat.getDrawable(context, iconRes)?.mutate()
+            if (drawable != null) {
+                drawable.colorFilter = PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN)
+                val inset = (size * 0.21f).toInt()
+                drawable.setBounds(inset, inset, size - inset, size - inset)
+                drawable.draw(canvas)
+            }
+            bitmap
+        }.getOrNull()
+    }
+
+    private fun buildExpandedRemoteViews(
+        context: Context,
+        snapshot: ChargingSnapshot,
+        smallIconRes: Int,
+        title: String,
+        subtitle: String
+    ): RemoteViews {
+        val rv = RemoteViews(context.packageName, R.layout.nowbar_charging_expanded)
+        val isBlue = snapshot.tier.isBlueCharging
+        val badgeBgRes = if (isBlue) {
+            R.drawable.bg_nowbar_charging_badge_blue
+        } else {
+            R.drawable.bg_nowbar_charging_badge_green
+        }
+        rv.setInt(R.id.charging_icon_badge, "setBackgroundResource", badgeBgRes)
+        rv.setImageViewResource(R.id.charging_card_icon, smallIconRes)
+        rv.setTextViewText(R.id.charging_card_title, title)
+        rv.setTextViewText(R.id.charging_card_subtitle, subtitle)
+
+        val percent = snapshot.levelPercent.coerceIn(0, 100)
+        if (isBlue) {
+            rv.setViewVisibility(R.id.charging_progress_blue, View.VISIBLE)
+            rv.setViewVisibility(R.id.charging_progress_green, View.GONE)
+            rv.setProgressBar(R.id.charging_progress_blue, 100, percent, false)
+        } else {
+            rv.setViewVisibility(R.id.charging_progress_blue, View.GONE)
+            rv.setViewVisibility(R.id.charging_progress_green, View.VISIBLE)
+            rv.setProgressBar(R.id.charging_progress_green, 100, percent, false)
+        }
+        return rv
+    }
+
     @SuppressLint("MissingPermission")
     private fun postChargingNotification(context: Context, snapshot: ChargingSnapshot) {
         val accentColor = if (snapshot.tier.isBlueCharging) {
@@ -237,17 +307,26 @@ object ChargingLiveMonitor {
         } else {
             COLOR_NORMAL_CHARGING
         }
-        val smallIconRes = if (snapshot.tier.usesDoubleBolt) {
-            R.drawable.oui_ic_device_super_fast_charging
-        } else {
-            R.drawable.oui_ic_device_charging
+        val smallIconRes = when {
+            snapshot.tier.isWireless -> R.drawable.oui_ic_device_wireless_charging
+            snapshot.tier.usesDoubleBolt -> R.drawable.oui_ic_device_super_fast_charging
+            else -> R.drawable.oui_ic_device_charging
         }
         val chipText = ChargingPolicy.formatChipText(snapshot)
         val title = ChargingPolicy.formatTitle(snapshot.tier)
         val subtitle = ChargingPolicy.formatSubtitle(snapshot)
+        val percent = snapshot.levelPercent.coerceIn(0, 100)
+
+        val isSamsung = DeviceProps.isSamsung()
+        val badgeBitmap = if (isSamsung) renderChargingBadgeBitmap(context, smallIconRes, accentColor) else null
+        val notifSmallIcon = if (badgeBitmap != null) {
+            IconCompat.createWithBitmap(badgeBitmap)
+        } else {
+            IconCompat.createWithResource(context, smallIconRes)
+        }
 
         val builder = NotificationCompat.Builder(context, "livebridge_network_connections")
-            .setSmallIcon(IconCompat.createWithResource(context, smallIconRes))
+            .setSmallIcon(notifSmallIcon)
             .setContentTitle(title)
             .setContentText(subtitle)
             .setShortCriticalText(chipText)
@@ -264,19 +343,29 @@ object ChargingLiveMonitor {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setColor(accentColor)
-            .setProgress(100, snapshot.levelPercent, false)
+            .setProgress(100, percent, false)
             .setStyle(
                 NotificationCompat.ProgressStyle()
-                    .setProgress(snapshot.levelPercent)
+                    .setProgress(percent)
                     .setStyledByProgress(true)
+                    .addProgressSegment(
+                        NotificationCompat.ProgressStyle.Segment(100).setColor(accentColor)
+                    )
             )
             .setRequestPromotedOngoing(true)
 
-        if (DeviceProps.isSamsung()) {
+        if (isSamsung) {
+            val expandedViews = buildExpandedRemoteViews(context, snapshot, smallIconRes, title, subtitle)
+            val chipIcon = Icon.createWithResource(context, smallIconRes)
+            val cardIcon = badgeBitmap?.let(Icon::createWithBitmap) ?: chipIcon
             val extras = Bundle().apply {
                 putBoolean("android.showSmallIcon", true)
+                putParcelable("android.ongoingActivityNoti.nowbarExpandRemoteView", expandedViews)
+                putParcelable("android.ongoingActivityNoti.chipIcon", chipIcon)
+                putParcelable("android.ongoingActivityNoti.cardIcon", cardIcon)
+                putParcelable("android.ongoingActivityNoti.nowbarIcon", cardIcon)
                 putInt("android.ongoingActivityNoti.chipBgColor", accentColor)
-                putInt("android.ongoingActivityNoti.progress", snapshot.levelPercent)
+                putInt("android.ongoingActivityNoti.progress", percent)
                 putInt("android.ongoingActivityNoti.progressMax", 100)
                 putInt("android.ongoingActivityNoti.progressSegments.progressColor", accentColor)
             }
@@ -286,6 +375,18 @@ object ChargingLiveMonitor {
         runCatching {
             NotificationManagerCompat.from(context).notify(NOTIF_ID, builder.build())
             posted = true
+            WearBridge.publishLiveUpdate(
+                context = context,
+                id = NOTIF_ID,
+                title = title,
+                text = subtitle,
+                chipText = chipText,
+                accentColor = accentColor,
+                progress = percent,
+                progressMax = 100,
+                indeterminate = false,
+                iconBitmap = badgeBitmap
+            )
         }.onFailure {
             Log.w(TAG, "Failed to post charging live update", it)
         }
@@ -294,6 +395,7 @@ object ChargingLiveMonitor {
     private fun cancelLocked(context: Context) {
         if (!posted) return
         runCatching { NotificationManagerCompat.from(context).cancel(NOTIF_ID) }
+        WearBridge.cancelLiveUpdate(context, NOTIF_ID)
         posted = false
     }
 }

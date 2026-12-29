@@ -4419,6 +4419,9 @@ object LiveUpdateNotifier {
                     methodName.contains("settext") || methodName.contains("setcharsequence")
 
                 for (field in fields) {
+                    if (field.name.removePrefix("m").equals("methodName", ignoreCase = true)) {
+                        continue
+                    }
                     val value = runCatching {
                         field.isAccessible = true
                         field.get(action)

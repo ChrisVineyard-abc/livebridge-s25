@@ -50,15 +50,15 @@
                             "signals":  [
                                             {
                                                 "stage":  4,
-                                                "pattern":  "(đã giao|giao thành công|hoàn tất|cảm ơn bạn đã đặt)"
+                                                "pattern":  "(?:(đã giao|giao thành công|hoàn tất|cảm ơn bạn đã đặt)|chúc ngon miệng|đơn đã được giao|đánh giá đơn hàng)"
                                             },
                                             {
                                                 "stage":  3,
-                                                "pattern":  "(đang giao|trên đường|tài xế đang đến|shipper đang đến|sắp đến)"
+                                                "pattern":  "(?:(đang giao|trên đường|tài xế đang đến|shipper đang đến|sắp đến)|đến nơi:|chuẩn bị thưởng thức|đang trên đường giao|sắp giao tới|tài xế sắp đến)"
                                             },
                                             {
                                                 "stage":  2,
-                                                "pattern":  "(đã lấy hàng|sẵn sàng giao|đã chuẩn bị xong|đã đóng gói)"
+                                                "pattern":  "(?:(đã lấy hàng|sẵn sàng giao|đã chuẩn bị xong|đã đóng gói)|tài xế đã lấy|đã nhận món|đang lấy đơn)"
                                             },
                                             {
                                                 "stage":  1,

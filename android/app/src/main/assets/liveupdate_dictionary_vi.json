@@ -24,7 +24,13 @@
                                                   "baemin",
                                                   "gojek",
                                                   "loship",
-                                                  "beamin"
+                                                  "beamin",
+                                                  "grabtaxi",
+                                                  "shopeefood",
+                                                  "foody",
+                                                  "be.android",
+                                                  "xanhsm",
+                                                  "ahamove"
                                               ],
                             "text_triggers":  [
                                                   "đơn hàng",
@@ -32,7 +38,10 @@
                                                   "đồ ăn",
                                                   "nhà hàng",
                                                   "tài xế",
-                                                  "shipper"
+                                                  "shipper",
+                                                  "grabfood",
+                                                  "đơn của bạn",
+                                                  "quán đang"
                                               ],
                             "exclude_patterns":  [
                                                      "(sinh nhật|chúc mừng)",
@@ -53,7 +62,7 @@
                                             },
                                             {
                                                 "stage":  1,
-                                                "pattern":  "(đang chuẩn bị|đang nấu|nhà hàng đang chuẩn bị)"
+                                                "pattern":  "(?:(đang chuẩn bị|đang nấu|nhà hàng đang chuẩn bị)|quán đang chuẩn bị|đặt thêm quán khác)"
                                             },
                                             {
                                                 "stage":  0,
@@ -75,13 +84,23 @@
                                                   "grab",
                                                   "be",
                                                   "gojek",
-                                                  "xanh"
+                                                  "xanh",
+                                                  "grabtaxi",
+                                                  "be.android",
+                                                  "xanhsm",
+                                                  "gsm",
+                                                  "vinasun"
                                               ],
                             "text_triggers":  [
                                                   "taxi",
                                                   "chuyến xe",
                                                   "tài xế",
-                                                  "đón"
+                                                  "đón",
+                                                  "chuyến đi",
+                                                  "điểm đón",
+                                                  "đặt xe",
+                                                  "grabbike",
+                                                  "grabcar"
                                               ],
                             "signals":  [
                                             {

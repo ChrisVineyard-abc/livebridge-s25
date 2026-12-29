@@ -18,13 +18,29 @@
                                                   "swiggy",
                                                   "blinkit",
                                                   "instamart",
-                                                  "bigbasket"
+                                                  "bigbasket",
+                                                  "grab",
+                                                  "grabtaxi",
+                                                  "shopeefood",
+                                                  "foody",
+                                                  "be.android",
+                                                  "xanhsm",
+                                                  "gojek",
+                                                  "loship",
+                                                  "ahamove"
                                               ],
                             "text_triggers":  [
                                                   "order",
                                                   "courier",
                                                   "food",
-                                                  "restaurant"
+                                                  "restaurant",
+                                                  "grabfood",
+                                                  "đơn hàng",
+                                                  "đơn của bạn",
+                                                  "quán đang",
+                                                  "tài xế",
+                                                  "shipper",
+                                                  "giao hàng"
                                               ],
                             "exclude_patterns":  [
                                                      "(happy birthday|birthday)",
@@ -37,23 +53,23 @@
                             "signals":  [
                                             {
                                                 "stage":  4,
-                                                "pattern":  "(delivery completed|order delivered|delivered|completed|enjoy(?: your (?:meal|order))?|thanks for ordering)"
+                                                "pattern":  "(?:(delivery completed|order delivered|delivered|completed|enjoy(?: your (?:meal|order))?|thanks for ordering)|đã giao|giao thành công|hoàn tất|cảm ơn bạn đã đặt|đơn hàng đã hoàn thành)"
                                             },
                                             {
                                                 "stage":  3,
-                                                "pattern":  "(out for delivery|on the way|heading to you|courier[^\\n]*(picked up|heading|on the way|nearby)|give[^\\n]{0,60}a\\s+moment\\s+to\\s+leave\\s+your\\s+order\\s+at\\s+the\\s+door)"
+                                                "pattern":  "(?:(out for delivery|on the way|heading to you|courier[^\\n]*(picked up|heading|on the way|nearby)|give[^\\n]{0,60}a\\s+moment\\s+to\\s+leave\\s+your\\s+order\\s+at\\s+the\\s+door)|đang giao|trên đường|tài xế đang đến|shipper đang đến|sắp đến|đang giao đến bạn|tài xế đang giao)"
                                             },
                                             {
                                                 "stage":  2,
-                                                "pattern":  "(order[^\\n]{0,40}(ready(?:\\s+for\\s+(?:pickup|delivery))?)|ready for pickup|ready for delivery|packed|almost ready)"
+                                                "pattern":  "(?:(order[^\\n]{0,40}(ready(?:\\s+for\\s+(?:pickup|delivery))?)|ready for pickup|ready for delivery|packed|almost ready)|đã lấy hàng|đã lấy món|sẵn sàng giao|đã chuẩn bị xong|đã đóng gói|tài xế đã đến quán|tài xế đang lấy)"
                                             },
                                             {
                                                 "stage":  1,
-                                                "pattern":  "(order[^\\n]{0,40}(preparing|in kitchen|being prepared|being cooked|cooking|assembling)|preparing|in kitchen|is being prepared|is being cooked|being cooked|cooking|assembling)"
+                                                "pattern":  "(?:(order[^\\n]{0,40}(preparing|in kitchen|being prepared|being cooked|cooking|assembling)|preparing|in kitchen|is being prepared|is being cooked|being cooked|cooking|assembling)|đang chuẩn bị|quán đang chuẩn bị|nhà hàng đang chuẩn bị|đang nấu|đang làm món|đặt thêm quán khác)"
                                             },
                                             {
                                                 "stage":  0,
-                                                "pattern":  "(order[^\\n]*(received|accepted|confirmed|created|placed|paid)|payment[^\\n]*(successful|confirmed|received|accepted))"
+                                                "pattern":  "(?:(order[^\\n]*(received|accepted|confirmed|created|placed|paid)|payment[^\\n]*(successful|confirmed|received|accepted))|đã đặt|đã xác nhận|đã thanh toán|đã nhận đơn|đang tìm tài xế)"
                                             }
                                         ]
                         },
@@ -68,33 +84,45 @@
                                                   "yango",
                                                   "yandex",
                                                   "didi",
-                                                  "grab"
+                                                  "grab",
+                                                  "grabtaxi",
+                                                  "be.android",
+                                                  "xanhsm",
+                                                  "gojek",
+                                                  "gsm",
+                                                  "vinasun"
                                               ],
                             "text_triggers":  [
                                                   "taxi",
                                                   "ride",
-                                                  "driver"
+                                                  "driver",
+                                                  "tài xế",
+                                                  "chuyến đi",
+                                                  "điểm đón",
+                                                  "đặt xe",
+                                                  "grabbike",
+                                                  "grabcar"
                                               ],
                             "signals":  [
                                             {
                                                 "stage":  4,
-                                                "pattern":  "(trip completed|arrived at destination|you\u0027?ve arrived)"
+                                                "pattern":  "(?:(trip completed|arrived at destination|you\u0027?ve arrived)|đã đến nơi|kết thúc chuyến|hoàn tất chuyến|chuyến đi đã hoàn thành)"
                                             },
                                             {
                                                 "stage":  3,
-                                                "pattern":  "(trip started|ride started|enjoy your ride)"
+                                                "pattern":  "(?:(trip started|ride started|enjoy your ride)|đang di chuyển|bắt đầu chuyến|đang trên đường đến điểm trả)"
                                             },
                                             {
                                                 "stage":  2,
-                                                "pattern":  "(driver[^\\n]*arriving|arriving in|on the way)"
+                                                "pattern":  "(?:(driver[^\\n]*arriving|arriving in|on the way)|tài xế đang đến|sắp đến điểm đón|đang tới điểm đón|tài xế đã đến điểm đón)"
                                             },
                                             {
                                                 "stage":  1,
-                                                "pattern":  "(driver found|driver assigned|matched with driver)"
+                                                "pattern":  "(?:(driver found|driver assigned|matched with driver)|đã tìm thấy tài xế|tài xế đã nhận|tài xế đang trên đường)"
                                             },
                                             {
                                                 "stage":  0,
-                                                "pattern":  "(searching for (a )?driver|finding driver)"
+                                                "pattern":  "(?:(searching for (a )?driver|finding driver)|đang tìm tài xế|tìm tài xế)"
                                             }
                                         ]
                         },

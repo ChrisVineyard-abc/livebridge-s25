@@ -2503,6 +2503,11 @@ object LiveUpdateNotifier {
                     chipIcon?.let { putParcelable("android.ongoingActivityNoti.chipIcon", it) }
                     cardBitmapIcon?.let {
                         putParcelable("android.ongoingActivityNoti.cardIcon", it)
+                    }
+                    // On One UI 9 lockscreen Now Bar, nowbarIcon is rendered inside a tinted circle
+                    // as a monochrome mask. Using chipIcon (transparent-background glyph) keeps it crisp
+                    // instead of turning a full-bleed app icon bitmap into a solid white circle.
+                    (chipIcon ?: cardBitmapIcon)?.let {
                         putParcelable("android.ongoingActivityNoti.nowbarIcon", it)
                     }
                 }
@@ -6091,7 +6096,20 @@ object LiveUpdateNotifier {
             )?.takeIf { it.isNotBlank() }
         val latestMessageText = extras?.getCharSequence(Notification.EXTRA_TEXT)
             ?.toString()?.takeIf { it.isNotBlank() }?.take(200)
-        val replyAccentColor = source.color.takeIf { it != Notification.COLOR_DEFAULT }
+        val appPresentationOverride = runCatching {
+            AppPresentationOverridesLoader.get(ConverterPrefs(context))
+                .resolve(sbn.packageName.lowercase(Locale.ROOT))
+        }.getOrNull()
+        val extractedAccentColor = resolveExtractedAppAccentColor(context, sbn.packageName)
+        val replyAccentColor = AppAccentColorPolicy.resolveColor(
+            mode = appPresentationOverride?.accentColorMode?.let {
+                if (it == AppAccentColorMode.DEFAULT) AppAccentColorMode.AUTO else it
+            } ?: AppAccentColorMode.AUTO,
+            customArgb = appPresentationOverride?.normalizedAccentColorArgb(),
+            sourceNotificationColor = source.color,
+            extractedAppIconColor = extractedAccentColor,
+            defaultColor = progressColor
+        )
         return Intent(context, ReplyInputActivity::class.java).apply {
             action = ReplyProxyService.ACTION_PROXY_REPLY
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -6106,9 +6124,7 @@ object LiveUpdateNotifier {
             putExtra(ReplyProxyService.EXTRA_REPLY_CONVERSATION, conversationTitle)
             putExtra(ReplyProxyService.EXTRA_REPLY_CONTEXT_TEXT, latestMessageText)
             putExtra(ReplyProxyService.EXTRA_REPLY_SOURCE_PACKAGE, sbn.packageName)
-            if (replyAccentColor != null) {
-                putExtra(ReplyProxyService.EXTRA_REPLY_ACCENT_COLOR, replyAccentColor)
-            }
+            putExtra(ReplyProxyService.EXTRA_REPLY_ACCENT_COLOR, replyAccentColor)
         }
     }
 

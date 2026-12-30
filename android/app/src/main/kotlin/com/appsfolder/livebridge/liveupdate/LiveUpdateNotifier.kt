@@ -2484,18 +2484,14 @@ object LiveUpdateNotifier {
             }
             rightContentIcon?.let(builder::setLargeIcon)
 
+            val chipIcon = runCatching {
+                (preferredSmallIcon ?: IconCompat.createWithResource(
+                    context,
+                    AppIcons.resolve(R.drawable.ic_stat_liveupdate, useOneUiIcons)
+                ))
+                    .toIcon(context)
+            }.getOrNull()
             val cardBitmapIcon = leftBitmap?.let { android.graphics.drawable.Icon.createWithBitmap(it) }
-            val chipIcon = if (appPresentationOverride.iconSource == NotificationIconSource.APP && cardBitmapIcon != null) {
-                cardBitmapIcon
-            } else {
-                runCatching {
-                    (preferredSmallIcon ?: IconCompat.createWithResource(
-                        context,
-                        AppIcons.resolve(R.drawable.ic_stat_liveupdate, useOneUiIcons)
-                    ))
-                        .toIcon(context)
-                }.getOrNull()
-            }
 
             builder.addExtras(
                 android.os.Bundle().apply {
@@ -6067,9 +6063,9 @@ object LiveUpdateNotifier {
                 .setShowsUserInterface(true)
                 .setContextual(copied.isContextual)
                 .setAuthenticationRequired(copied.isAuthenticationRequired)
-            (copied.remoteInputs.orEmpty().asList() + copied.dataOnlyRemoteInputs.orEmpty().asList())
-                .distinctBy { it.resultKey }
-                .forEach(actionBuilder::addRemoteInput)
+            // Do NOT attach RemoteInput directly here: One UI hides RemoteInput reply buttons on
+            // promoted/Now Bar live cards. Keeping a plain activity action shows "Reply" alongside
+            // "Like" and opens ReplyInputActivity directly on tap.
             actionBuilder.build()
         } catch (e: Exception) {
             Log.w(TAG, "Failed to build proxy reply action for mirrorKey=$mirrorKey", e)

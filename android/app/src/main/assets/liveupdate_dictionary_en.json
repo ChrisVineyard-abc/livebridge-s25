@@ -53,15 +53,15 @@
                             "signals":  [
                                             {
                                                 "stage":  4,
-                                                "pattern":  "(?:(?:(delivery completed|order delivered|delivered|completed|enjoy(?: your (?:meal|order))?|thanks for ordering)|đã giao|giao thành công|hoàn tất|cảm ơn bạn đã đặt|đơn hàng đã hoàn thành)|chúc ngon miệng|đơn đã được giao|đánh giá đơn hàng)"
+                                                "pattern":  "(?:(delivery completed|order delivered|delivered|completed|enjoy(?: your (?:meal|order))?|thanks for ordering)|đã giao|giao thành công|hoàn tất|cảm ơn bạn đã đặt|đơn hàng đã hoàn thành|chúc ngon miệng|đơn đã được giao|đánh giá đơn hàng)"
                                             },
                                             {
                                                 "stage":  3,
-                                                "pattern":  "(?:(?:(out for delivery|on the way|heading to you|courier[^\\n]*(picked up|heading|on the way|nearby)|give[^\\n]{0,60}a\\s+moment\\s+to\\s+leave\\s+your\\s+order\\s+at\\s+the\\s+door)|đang giao|trên đường|tài xế đang đến|shipper đang đến|sắp đến|đang giao đến bạn|tài xế đang giao)|đến nơi:|chuẩn bị thưởng thức|đang trên đường giao|sắp giao tới|tài xế sắp đến)"
+                                                "pattern":  "(?:(out for delivery|on the way|heading to you|courier[^\\n]*(picked up|heading|on the way|nearby)|give[^\\n]{0,60}a\\s+moment\\s+to\\s+leave\\s+your\\s+order\\s+at\\s+the\\s+door)|đang giao|trên đường|tài xế đang đến|shipper đang đến|sắp đến|đang giao đến bạn|tài xế đang giao|đến nơi:|chuẩn bị thưởng thức|đang trên đường giao|sắp giao tới|tài xế sắp đến)"
                                             },
                                             {
                                                 "stage":  2,
-                                                "pattern":  "(?:(?:(order[^\\n]{0,40}(ready(?:\\s+for\\s+(?:pickup|delivery))?)|ready for pickup|ready for delivery|packed|almost ready)|đã lấy hàng|đã lấy món|sẵn sàng giao|đã chuẩn bị xong|đã đóng gói|tài xế đã đến quán|tài xế đang lấy)|tài xế đã lấy|đã nhận món|đang lấy đơn)"
+                                                "pattern":  "(?:(order[^\\n]{0,40}(ready(?:\\s+for\\s+(?:pickup|delivery))?)|ready for pickup|ready for delivery|packed|almost ready)|đã lấy hàng|đã lấy món|sẵn sàng giao|đã chuẩn bị xong|đã đóng gói|tài xế đã đến quán|tài xế đang lấy|tài xế đã lấy|đã nhận món|đang lấy đơn)"
                                             },
                                             {
                                                 "stage":  1,

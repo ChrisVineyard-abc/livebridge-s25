@@ -37,6 +37,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.appsfolder.livebridge.R
+import com.appsfolder.livebridge.ui.oneui.AppIcons
 import com.appsfolder.livebridge.wear.WearBridge
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -205,6 +206,9 @@ object LiveUpdateNotifier {
     private val callMirrorStates = mutableMapOf<String, CallMirrorState>()
     private val mirrorKeysByNotificationId = mutableMapOf<Int, String>()
     private val userDismissedMirrorKeys = mutableSetOf<String>()
+    private val persistedDismissedMirrors = mutableMapOf<String, PersistedDismissedMirror>()
+    private var dismissedStateLoaded = false
+    private val suppressAlertForCurrentMirror = ThreadLocal<Boolean>()
     private val sourceContentRevisions = NotificationRevisionPolicy()
     private val programmaticMirrorCancelDeadlines = mutableMapOf<Int, Long>()
     private var callMirrorGenerationCounter = 0L
@@ -470,9 +474,11 @@ object LiveUpdateNotifier {
             callMirrorStates.clear()
             mirrorKeysByNotificationId.clear()
             userDismissedMirrorKeys.clear()
+            persistedDismissedMirrors.clear()
             sourceContentRevisions.clear()
             programmaticMirrorCancelDeadlines.clear()
         }
+        lastAppContext?.let(DismissedMirrorStore::clear)
         MirrorActionHelper.clearAll()
     }
 
@@ -501,9 +507,23 @@ object LiveUpdateNotifier {
         return notificationIds.size
     }
 
-    fun maybeMirror(context: Context, prefs: ConverterPrefs, sbn: StatusBarNotification): MirrorResult {
+    fun maybeMirror(
+        context: Context,
+        prefs: ConverterPrefs,
+        sbn: StatusBarNotification,
+        suppressAlert: Boolean = false
+    ): MirrorResult {
         ensureChannel(context)
+        ensureDismissedStateLoaded(context)
+        suppressAlertForCurrentMirror.set(suppressAlert)
+        return try {
+            maybeMirrorInternal(context, prefs, sbn)
+        } finally {
+            suppressAlertForCurrentMirror.set(false)
+        }
+    }
 
+    private fun maybeMirrorInternal(context: Context, prefs: ConverterPrefs, sbn: StatusBarNotification): MirrorResult {
         val manager = NotificationManagerCompat.from(context)
         if (!prefs.getConverterEnabled()) {
             val staleAggregateIds = synchronized(stateLock) {
@@ -523,14 +543,22 @@ object LiveUpdateNotifier {
             cancelMirrorsForIgnoredSource(manager, sbn)
             return notMirroredResult()
         }
-        synchronized(stateLock) {
+        val persistAfterRevive = synchronized(stateLock) {
             val revivedKeys = sourceContentRevisions.observe(sbn.key, sourceText)
             if (revivedKeys.isNotEmpty()) {
                 userDismissedMirrorKeys.removeAll(revivedKeys)
                 sbnToAggregateKey[sbn.key]?.let(userDismissedMirrorKeys::remove)
                 sbnToOtpAggregateKey[sbn.key]?.let(userDismissedMirrorKeys::remove)
+                if (persistedDismissedMirrors.remove(sbn.key) != null) {
+                    persistedDismissedMirrors.toMap()
+                } else {
+                    null
+                }
+            } else {
+                null
             }
         }
+        persistAfterRevive?.let { DismissedMirrorStore.save(context, it) }
         if (prefs.getSyncDndEnabled() && isDoNotDisturbActive(context)) {
             val staleAggregateIds = synchronized(stateLock) {
                 clearAggregateTrackingForSbnKeyLocked(sbn.key)
@@ -1570,20 +1598,95 @@ object LiveUpdateNotifier {
         }
     }
 
+    internal fun hasActiveMirrorForSourceKey(sourceKey: String): Boolean {
+        if (sourceKey.isBlank()) return false
+        return synchronized(stateLock) {
+            val publishedKeys = mirrorKeysByNotificationId.values
+            sourceKey in publishedKeys ||
+                sbnToAggregateKey[sourceKey]?.let { it in publishedKeys } == true ||
+                sbnToOtpAggregateKey[sourceKey]?.let { it in publishedKeys } == true
+        }
+    }
+
+    internal fun isUserDismissed(context: Context, sourceKey: String): Boolean {
+        if (sourceKey.isBlank()) return false
+        ensureDismissedStateLoaded(context)
+        return synchronized(stateLock) {
+            isUserDismissedMirrorLocked(sourceKey) ||
+                sbnToAggregateKey[sourceKey]?.let(::isUserDismissedMirrorLocked) == true ||
+                sbnToOtpAggregateKey[sourceKey]?.let(::isUserDismissedMirrorLocked) == true
+        }
+    }
+
+    private fun ensureDismissedStateLoaded(context: Context) {
+        if (dismissedStateLoaded) return
+        val appCtx = context.applicationContext
+        lastAppContext = appCtx
+        val loaded = DismissedMirrorStore.load(appCtx)
+        synchronized(stateLock) {
+            if (dismissedStateLoaded) return
+            dismissedStateLoaded = true
+            persistedDismissedMirrors.clear()
+            persistedDismissedMirrors.putAll(loaded)
+            for ((sourceKey, entry) in loaded) {
+                userDismissedMirrorKeys.add(sourceKey)
+                userDismissedMirrorKeys.addAll(entry.mirrorKeys)
+                sourceContentRevisions.restoreDismissed(
+                    key = sourceKey,
+                    contentHashHex = entry.contentHashHex,
+                    mirrorKeys = entry.mirrorKeys + sourceKey
+                )
+            }
+        }
+    }
+
+    private fun recordPersistedDismissalLocked(sourceKey: String, mirrorKeys: Set<String>) {
+        if (sourceKey.isBlank()) return
+        val allMirrorKeys = mirrorKeys + sourceKey
+        persistedDismissedMirrors[sourceKey] = PersistedDismissedMirror(
+            sourceKey = sourceKey,
+            contentHashHex = sourceContentRevisions.fingerprintHex(sourceKey),
+            mirrorKeys = allMirrorKeys,
+            dismissedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    internal fun reviveSourceKeyOnFreshPost(context: Context, sourceKey: String) {
+        if (sourceKey.isBlank()) return
+        ensureDismissedStateLoaded(context)
+        val snapshotToPersist = synchronized(stateLock) {
+            userDismissedMirrorKeys.remove(sourceKey)
+            userDismissedMirrorKeys.removeAll(sourceContentRevisions.remove(sourceKey))
+            sbnToAggregateKey[sourceKey]?.let(userDismissedMirrorKeys::remove)
+            sbnToOtpAggregateKey[sourceKey]?.let(userDismissedMirrorKeys::remove)
+            if (persistedDismissedMirrors.remove(sourceKey) != null) {
+                persistedDismissedMirrors.toMap()
+            } else {
+                null
+            }
+        }
+        snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
+    }
+
     fun cancelMirrored(context: Context, sbn: StatusBarNotification) =
         cancelMirroredSourceKey(context, sbn.key)
 
     internal fun cancelMirroredSourceKey(context: Context, sourceKey: String) {
         try {
             val manager = NotificationManagerCompat.from(context)
+            var snapshotToPersist: Map<String, PersistedDismissedMirror>? = null
             val staleAggregateIds = synchronized(stateLock) {
                 val directMirrorId = mirrorIdForKey(sourceKey)
                 userDismissedMirrorKeys.remove(sourceKey)
                 userDismissedMirrorKeys.removeAll(sourceContentRevisions.remove(sourceKey))
+                if (persistedDismissedMirrors.remove(sourceKey) != null) {
+                    snapshotToPersist = persistedDismissedMirrors.toMap()
+                }
                 callMirrorStates.remove(sourceKey)
                 mirrorKeysByNotificationId.remove(directMirrorId)
                 clearAggregateTrackingForSbnKeyLocked(sourceKey)
             }
+            snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
             staleAggregateIds.forEach { cancelMirroredNotification(manager, it) }
             cancelMirroredNotification(manager, mirrorIdForKey(sourceKey))
         } catch (error: Throwable) {
@@ -1620,6 +1723,7 @@ object LiveUpdateNotifier {
             return
         }
 
+        var snapshotToPersist: Map<String, PersistedDismissedMirror>? = null
         val dismissedSourceKeys = synchronized(stateLock) {
             val now = SystemClock.elapsedRealtime()
             pruneProgrammaticMirrorCancelsLocked(now)
@@ -1632,18 +1736,24 @@ object LiveUpdateNotifier {
             val sourceKeys = aggregateStates[mirrorKey]?.activeSbnKeys?.toSet()
                 ?: otpAggregateStates[mirrorKey]?.activeSbnKeys?.toSet()
                 ?: setOf(mirrorKey)
-            sourceKeys.forEach { sourceContentRevisions.dismissed(it, setOf(mirrorKey)) }
+            sourceKeys.forEach {
+                sourceContentRevisions.dismissed(it, setOf(mirrorKey))
+                recordPersistedDismissalLocked(it, setOf(mirrorKey))
+            }
+            snapshotToPersist = persistedDismissedMirrors.toMap()
             callMirrorStates.remove(mirrorKey)
             smartAnimationGenerations.remove(mirrorKey)
             smartAnimationStates.remove(mirrorKey)
             otpAnimationGenerations.remove(mirrorKey)
             sourceKeys
         }
+        snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
         MirrorActionHelper.clearActionsForNotification(sbn.id)
-        dismissedSourceKeys.forEach(LiveUpdateNotificationListenerService::cancelSnoozedSource)
+        dismissedSourceKeys.forEach(LiveUpdateNotificationListenerService::stopFastPollForSnoozedSource)
     }
 
     fun dismissFromWatch(context: Context, notificationId: Int) {
+        var snapshotToPersist: Map<String, PersistedDismissedMirror>? = null
         val dismissedSourceKeys = synchronized(stateLock) {
             val mirrorKey = mirrorKeysByNotificationId.remove(notificationId)
             val sourceKeys = if (mirrorKey != null) {
@@ -1651,7 +1761,11 @@ object LiveUpdateNotifier {
                 val keys = aggregateStates[mirrorKey]?.activeSbnKeys?.toSet()
                     ?: otpAggregateStates[mirrorKey]?.activeSbnKeys?.toSet()
                     ?: setOf(mirrorKey)
-                keys.forEach { sourceContentRevisions.dismissed(it, setOf(mirrorKey)) }
+                keys.forEach {
+                    sourceContentRevisions.dismissed(it, setOf(mirrorKey))
+                    recordPersistedDismissalLocked(it, setOf(mirrorKey))
+                }
+                snapshotToPersist = persistedDismissedMirrors.toMap()
                 callMirrorStates.remove(mirrorKey)
                 smartAnimationGenerations.remove(mirrorKey)
                 smartAnimationStates.remove(mirrorKey)
@@ -1664,10 +1778,11 @@ object LiveUpdateNotifier {
                 SystemClock.elapsedRealtime() + PROGRAMMATIC_MIRROR_CANCEL_GRACE_MS
             sourceKeys
         }
+        snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
         MirrorActionHelper.clearActionsForNotification(notificationId)
         NotificationManagerCompat.from(context).cancel(notificationId)
         WearBridge.cancelLiveUpdate(context, notificationId)
-        dismissedSourceKeys.forEach(LiveUpdateNotificationListenerService::cancelSnoozedSource)
+        dismissedSourceKeys.forEach(LiveUpdateNotificationListenerService::stopFastPollForSnoozedSource)
     }
 
     fun handleMirroredActionDismiss(
@@ -1677,6 +1792,7 @@ object LiveUpdateNotifier {
         notificationId: Int
     ) {
         val manager = NotificationManagerCompat.from(context)
+        var snapshotToPersist: Map<String, PersistedDismissedMirror>? = null
         val notificationIds = synchronized(stateLock) {
             val trackedMirrorKey = mirrorKeysByNotificationId.remove(notificationId)
             val aggregateKeys = listOfNotNull(
@@ -1700,6 +1816,8 @@ object LiveUpdateNotifier {
             userDismissedMirrorKeys.addAll(allKeys)
             if (sourceKey.isNotBlank()) {
                 sourceContentRevisions.dismissed(sourceKey, allKeys)
+                recordPersistedDismissalLocked(sourceKey, allKeys)
+                snapshotToPersist = persistedDismissedMirrors.toMap()
             }
             for (key in allKeys) {
                 smartAnimationGenerations.remove(key)
@@ -1709,6 +1827,7 @@ object LiveUpdateNotifier {
             }
             ids
         }
+        snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
         notificationIds.forEach { id ->
             cancelMirroredNotification(manager, id)
         }
@@ -1716,6 +1835,7 @@ object LiveUpdateNotifier {
 
     fun handleMirroredContentTap(context: Context, sourceKey: String) {
         val manager = NotificationManagerCompat.from(context)
+        var snapshotToPersist: Map<String, PersistedDismissedMirror>? = null
         val notificationIds = synchronized(stateLock) {
             val aggregateKeys = listOfNotNull(
                 sbnToAggregateKey[sourceKey],
@@ -1729,6 +1849,8 @@ object LiveUpdateNotifier {
             userDismissedMirrorKeys.add(sourceKey)
             userDismissedMirrorKeys.addAll(aggregateKeys)
             sourceContentRevisions.dismissed(sourceKey, aggregateKeys + sourceKey)
+            recordPersistedDismissalLocked(sourceKey, aggregateKeys + sourceKey)
+            snapshotToPersist = persistedDismissedMirrors.toMap()
             for (key in aggregateKeys + sourceKey) {
                 smartAnimationGenerations.remove(key)
                 smartAnimationStates.remove(key)
@@ -1737,6 +1859,7 @@ object LiveUpdateNotifier {
             }
             ids
         }
+        snapshotToPersist?.let { DismissedMirrorStore.save(context, it) }
         notificationIds.forEach { notificationId ->
             cancelMirroredNotification(manager, notificationId)
         }
@@ -2156,16 +2279,24 @@ object LiveUpdateNotifier {
         val perAppNotificationSound =
             runtimePrefs.getPerAppNotificationSoundEnabled()
         val convertedNotificationVibration = runtimePrefs.getConvertedNotificationVibrationEnabled()
-        val effectiveChannel = resolveEffectiveMirrorChannel(
-            context = context,
-            sbn = sbn,
-            appName = appName,
-            mirrorChannel = mirrorChannel,
-            appPresentationOverride = appPresentationOverride,
-            perAppSoundEnabled = perAppNotificationSound,
-            globalSoundEnabled = convertedNotificationSound,
-            globalVibrationEnabled = convertedNotificationVibration
-        )
+        val effectiveChannel = if (suppressAlertForCurrentMirror.get() == true) {
+            ResolvedMirrorChannel(
+                channelId = mirrorChannel.id(audible = false, vibrating = false),
+                audible = false,
+                vibrating = false
+            )
+        } else {
+            resolveEffectiveMirrorChannel(
+                context = context,
+                sbn = sbn,
+                appName = appName,
+                mirrorChannel = mirrorChannel,
+                appPresentationOverride = appPresentationOverride,
+                perAppSoundEnabled = perAppNotificationSound,
+                globalSoundEnabled = convertedNotificationSound,
+                globalVibrationEnabled = convertedNotificationVibration
+            )
+        }
         val visibility = when {
             preferMediaControls &&
                     !runtimePrefs.getSmartMediaPlaybackShowOnLockScreen() ->
@@ -2209,6 +2340,7 @@ object LiveUpdateNotifier {
         }
         val extractedIconColor = if (effectiveAccentMode == AppAccentColorMode.AUTO) {
             resolveExtractedAppAccentColor(context, sbn.packageName)
+                ?: extractAccentColorFromBitmap(sourceLargeIcon)
         } else {
             null
         }
@@ -2282,6 +2414,7 @@ object LiveUpdateNotifier {
             builder.setChronometerCountDown(false)
         }
 
+        val useOneUiIcons = runtimePrefs.getOneUiIconsEnabled()
         val accessoryBatteryIconRes = if (smartRuleId == "external_device") {
             val batteryTitle = source.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
             val batteryBody = collectNotificationText(source, sbn.packageName, includeRemoteViewTexts = false)
@@ -2293,7 +2426,7 @@ object LiveUpdateNotifier {
             )
             if (batteryMatch != null) {
                 val lower = "${batteryMatch.deviceName.orEmpty()} $batteryTitle $batteryBody".lowercase(Locale.ROOT)
-                when {
+                val rawIconRes = when {
                     lower.contains("buds") || lower.contains("earbud") || lower.contains("airpod") || lower.contains("auricolar") ->
                         R.drawable.oui_systemui_ic_buds4_pair_solid
                     lower.contains("watch") || lower.contains("orologio") ->
@@ -2302,6 +2435,7 @@ object LiveUpdateNotifier {
                         R.drawable.oui_list_ic_headset
                     else -> null
                 }
+                rawIconRes?.let { AppIcons.resolve(it, useOneUiIcons) }
             } else {
                 null
             }
@@ -2351,7 +2485,10 @@ object LiveUpdateNotifier {
             rightContentIcon?.let(builder::setLargeIcon)
 
             val chipIcon = runCatching {
-                (preferredSmallIcon ?: IconCompat.createWithResource(context, R.drawable.ic_stat_liveupdate))
+                (preferredSmallIcon ?: IconCompat.createWithResource(
+                    context,
+                    AppIcons.resolve(R.drawable.ic_stat_liveupdate, useOneUiIcons)
+                ))
                     .toIcon(context)
             }.getOrNull()
             val cardBitmapIcon = leftBitmap?.let { android.graphics.drawable.Icon.createWithBitmap(it) }
@@ -4143,7 +4280,13 @@ object LiveUpdateNotifier {
         sourceIcon: IconCompat?
     ) {
         builder.setSmallIcon(
-            sourceIcon ?: IconCompat.createWithResource(context, R.drawable.ic_stat_liveupdate)
+            sourceIcon ?: IconCompat.createWithResource(
+                context,
+                AppIcons.resolve(
+                    R.drawable.ic_stat_liveupdate,
+                    ConverterPrefs(context).getOneUiIconsEnabled()
+                )
+            )
         )
     }
 
@@ -4598,7 +4741,13 @@ object LiveUpdateNotifier {
         )
 
         return NotificationCompat.Action.Builder(
-            IconCompat.createWithResource(context, R.drawable.ic_content_copy_24),
+            IconCompat.createWithResource(
+                context,
+                AppIcons.resolve(
+                    R.drawable.ic_content_copy_24,
+                    ConverterPrefs(context).getOneUiIconsEnabled()
+                )
+            ),
             otpActionLabel(context),
             pendingIntent
         ).build()
@@ -4608,15 +4757,9 @@ object LiveUpdateNotifier {
         return NativeAppStrings.text(context, "Copy code", "Скопировать код", "Copiar código", "Code kopieren", "Kodu kopyala")
     }
 
-    private fun resolveExtractedAppAccentColor(context: Context, packageName: String): Int? {
-        val key = packageName.trim().lowercase(Locale.ROOT)
-        if (key.isEmpty()) return null
-        val cached = appIconColorCache[key]
-        if (cached != null) {
-            return cached.takeIf { it != NO_EXTRACTED_COLOR }
-        }
-        val extracted = runCatching {
-            val bitmap = resolveAppLargeIconBitmap(context, packageName) ?: return@runCatching null
+    private fun extractAccentColorFromBitmap(bitmap: Bitmap?): Int? {
+        bitmap ?: return null
+        return runCatching {
             val sampleSize = 24
             val scaled = if (bitmap.width != sampleSize || bitmap.height != sampleSize) {
                 Bitmap.createScaledBitmap(bitmap, sampleSize, sampleSize, true)
@@ -4628,6 +4771,16 @@ object LiveUpdateNotifier {
             if (scaled !== bitmap) scaled.recycle()
             AppAccentColorPolicy.extractDominantColorFromPixels(pixels)
         }.getOrNull()
+    }
+
+    private fun resolveExtractedAppAccentColor(context: Context, packageName: String): Int? {
+        val key = packageName.trim().lowercase(Locale.ROOT)
+        if (key.isEmpty()) return null
+        val cached = appIconColorCache[key]
+        if (cached != null) {
+            return cached.takeIf { it != NO_EXTRACTED_COLOR }
+        }
+        val extracted = extractAccentColorFromBitmap(resolveAppLargeIconBitmap(context, packageName))
         appIconColorCache[key] = extracted ?: NO_EXTRACTED_COLOR
         return extracted
     }

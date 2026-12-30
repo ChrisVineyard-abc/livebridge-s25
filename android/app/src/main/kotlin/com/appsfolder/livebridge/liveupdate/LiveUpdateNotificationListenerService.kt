@@ -31,6 +31,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
     private val selfDismissLock = Any()
     private val selfDismissedSourceKeys = mutableSetOf<String>()
     private val snoozedMirroredDigests = mutableMapOf<String, Int>()
+    private val legacySnoozedDigests = mutableMapOf<String, Int>()
     private val fastPollSnoozedKeys = mutableSetOf<String>()
     private var snoozedPollScheduled = false
     private var rebindAttempts = 0
@@ -59,6 +60,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
                 if (destroyed || !listenerConnected) return@post
                 if (!prefs.getConverterEnabled()) {
                     snoozedMirroredDigests.clear()
+                    legacySnoozedDigests.clear()
                     fastPollSnoozedKeys.clear()
                     return@post
                 }
@@ -82,6 +84,10 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
                     val settings = prefs.runtimeSettingsSnapshot()
                     val filter = (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                         .currentInterruptionFilter
+                    val previousFilter = lastInterruptionFilter
+                    val dndJustEnded = previousFilter != null &&
+                        isDndInterruptionFilter(previousFilter) &&
+                        !isDndInterruptionFilter(filter)
                     if (settings != lastSettings || filter != lastInterruptionFilter) {
                         refreshPolicy.invalidate()
                         lastSettings = settings
@@ -103,7 +109,11 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
                                 sbn.key, sbn.postTime, SystemClock.elapsedRealtime(),
                                 LiveUpdateNotifier.needsPeriodicRefresh(sbn.notification)
                             )) continue
-                        processSafely(sbn)
+                        processSafely(
+                            sbn = sbn,
+                            fromRecoveryScan = true,
+                            suppressAlert = dndJustEnded
+                        )
                     }
                 } catch (error: Throwable) {
                     Log.w(TAG, "Snapshot sync failed", error)
@@ -150,6 +160,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
 
         processingHandler.post {
             if (destroyed || !listenerConnected) return@post
+            recoverStaleSnoozedInteractiveNotifications()
             refreshPolicy.invalidate()
             val snapshots = try {
                 activeNotifications?.toList()
@@ -160,7 +171,9 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
             reconcileSources(snapshots)
             syncSnoozedLiveUpdates(snapshots)
             for (sbn in snapshots) {
-                if (sbn.packageName != packageName) processSafely(sbn)
+                if (sbn.packageName != packageName) {
+                    processSafely(sbn, fromRecoveryScan = true, suppressAlert = true)
+                }
             }
         }
     }
@@ -182,7 +195,42 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         }
         processingHandler.post {
             if (!destroyed) {
-                sourceLifecycle.posted(sbn.key)
+                val digest = contentDigest(sbn)
+                val hadTrackedSnooze = snoozedMirroredDigests.containsKey(sbn.key) ||
+                    legacySnoozedDigests.containsKey(sbn.key)
+                val wasUnchangedSnoozeExpiry = (snoozedMirroredDigests[sbn.key] == digest) ||
+                    (legacySnoozedDigests[sbn.key] == digest)
+                val wasIntentionallyRemoved = sourceLifecycle.posted(sbn.key)
+                snoozedMirroredDigests.remove(sbn.key)
+                legacySnoozedDigests.remove(sbn.key)
+                fastPollSnoozedKeys.remove(sbn.key)
+
+                if (wasUnchangedSnoozeExpiry) {
+                    // Android's 24h snooze timer expired on an unchanged notification.
+                    // Never resurrect a dismissed mirror or re-alert the user hours later.
+                    if (isStaleNonOngoingNotification(sbn) && !LiveUpdateNotifier.hasActiveMirrorForSourceKey(sbn.key)) {
+                        refreshPolicy.record(sbn.key, sbn.postTime, SystemClock.elapsedRealtime())
+                        return@post
+                    }
+                    if (LiveUpdateNotifier.isUserDismissed(applicationContext, sbn.key)) {
+                        reSnoozeIfStillHidden(sbn)
+                        refreshPolicy.record(sbn.key, sbn.postTime, SystemClock.elapsedRealtime())
+                        return@post
+                    }
+                    processSafely(sbn, fromRecoveryScan = false, suppressAlert = true)
+                    return@post
+                }
+
+                // Skip clearable non-ongoing notifications whose postTime is already hours/10m+ old
+                // (e.g. a leftover 24h snooze expiring after a process restart).
+                if (isStaleNonOngoingNotification(sbn) && !LiveUpdateNotifier.hasActiveMirrorForSourceKey(sbn.key)) {
+                    refreshPolicy.record(sbn.key, sbn.postTime, SystemClock.elapsedRealtime())
+                    return@post
+                }
+
+                if (wasIntentionallyRemoved && !hadTrackedSnooze) {
+                    LiveUpdateNotifier.reviveSourceKeyOnFreshPost(applicationContext, sbn.key)
+                }
                 processSafely(sbn)
             }
         }
@@ -223,6 +271,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         snapshotSyncScheduled = false
         snoozedPollScheduled = false
         snoozedMirroredDigests.clear()
+        legacySnoozedDigests.clear()
         fastPollSnoozedKeys.clear()
         if (activeInstance === this) {
             activeInstance = null
@@ -251,14 +300,70 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         for (key in missing) {
             refreshPolicy.remove(key)
             snoozedMirroredDigests.remove(key)
+            legacySnoozedDigests.remove(key)
             fastPollSnoozedKeys.remove(key)
             LiveUpdateNotifier.cancelMirroredSourceKey(applicationContext, key)
         }
     }
 
-    private fun processSafely(sbn: StatusBarNotification) {
+    private fun isDndInterruptionFilter(filter: Int): Boolean {
+        return when (filter) {
+            NotificationManager.INTERRUPTION_FILTER_NONE,
+            NotificationManager.INTERRUPTION_FILTER_PRIORITY,
+            NotificationManager.INTERRUPTION_FILTER_ALARMS -> true
+            else -> false
+        }
+    }
+
+    private fun isStaleNonOngoingNotification(sbn: StatusBarNotification): Boolean {
+        val extras = sbn.notification.extras
+        val hasProgress = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0 ||
+            extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        return StaleNotificationPolicy.isStaleNonOngoing(
+            nowMs = System.currentTimeMillis(),
+            postTimeMs = sbn.postTime,
+            isOngoing = sbn.isOngoing,
+            isClearable = sbn.isClearable,
+            hasProgress = hasProgress
+        )
+    }
+
+    private fun reSnoozeIfStillHidden(sbn: StatusBarNotification) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !prefs.getConverterEnabled()) return
+        val extras = sbn.notification.extras
+        val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
+        val progressIndeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        val shouldSnooze = OriginalDismissStrategy.shouldSnoozeInsteadOfCancel(
+            isOngoing = sbn.isOngoing,
+            isClearable = sbn.isClearable,
+            isProgressDedup = false,
+            progressMax = progressMax,
+            progressIndeterminate = progressIndeterminate
+        )
+        if (!shouldSnooze) return
+        val overridesState = AppPresentationOverridesLoader.get(prefs)
+        if (!overridesState.resolve(sbn.packageName.lowercase()).removeOriginalMessage) return
+        runCatching {
+            rememberSelfDismissedSourceKey(sbn.key)
+            snoozeNotification(sbn.key, ONGOING_SNOOZE_DURATION_MS)
+            snoozedMirroredDigests[sbn.key] = contentDigest(sbn)
+        }
+    }
+
+    private fun processSafely(
+        sbn: StatusBarNotification,
+        fromRecoveryScan: Boolean = false,
+        suppressAlert: Boolean = false
+    ) {
         try {
-            if (processIncomingNotification(sbn)) {
+            if (fromRecoveryScan &&
+                isStaleNonOngoingNotification(sbn) &&
+                !LiveUpdateNotifier.hasActiveMirrorForSourceKey(sbn.key)
+            ) {
+                refreshPolicy.record(sbn.key, sbn.postTime, SystemClock.elapsedRealtime())
+                return
+            }
+            if (processIncomingNotification(sbn, suppressAlert = suppressAlert)) {
                 refreshPolicy.record(sbn.key, sbn.postTime, SystemClock.elapsedRealtime())
             } else {
                 refreshPolicy.remove(sbn.key)
@@ -268,7 +373,10 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private fun processIncomingNotification(sbn: StatusBarNotification): Boolean {
+    private fun processIncomingNotification(
+        sbn: StatusBarNotification,
+        suppressAlert: Boolean = false
+    ): Boolean {
         val ranking = Ranking()
         val hasRanking = try {
             currentRanking.getRanking(sbn.key, ranking)
@@ -305,7 +413,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
             AccessoryBatteryLiveMonitor.syncNow(applicationContext)
             return true
         }
-        val result = LiveUpdateNotifier.maybeMirror(applicationContext, prefs, sbn)
+        val result = LiveUpdateNotifier.maybeMirror(applicationContext, prefs, sbn, suppressAlert = suppressAlert)
         if (!prefs.getConverterEnabled()) return false
         if (result.mirrored) {
             ConversionLogStore.upsertMirroredNotification(
@@ -331,7 +439,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
 
     private fun extractLogText(notification: android.app.Notification): String {
         val extras = notification.extras
-        return extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
+        val direct = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -342,7 +450,21 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
             ?: extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
                 ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
                 ?.joinToString("\n")
-                .orEmpty()
+                ?.takeIf { it.isNotEmpty() }
+        if (direct != null) return direct
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            @Suppress("DEPRECATION")
+            val latestMessage = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+                ?.let(Notification.MessagingStyle.Message::getMessagesFromBundleArray)
+                ?.asReversed()
+                ?.firstOrNull { !it.text.isNullOrBlank() }
+                ?.text
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (latestMessage != null) return latestMessage
+        }
+        return ""
     }
 
     private fun maybeDismissOriginalSource(
@@ -393,23 +515,25 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
         val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
         val progressIndeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
-        val contentRevision = "$title\n${extractLogText(sbn.notification)}\n$progress/$progressMax/$progressIndeterminate".hashCode()
+        val messagingTail = extractMessagingTail(extras)
+        val contentRevision = "$title\n${extractLogText(sbn.notification)}\n$messagingTail\n$progress/$progressMax/$progressIndeterminate".hashCode()
         val removalKey = "${sbn.packageName}|${sbn.notification.channelId}|${sbn.id}|$contentRevision"
         if (!originalRemovalPolicy.mayRemove(removalKey, SystemClock.elapsedRealtime(), persistent = false)) return
         rememberSelfDismissedSourceKey(sbn.key)
         sourceLifecycle.retainMirrorAfterRemoval(sbn.key)
-        val hasInteractiveActions = hasInteractiveSourceActions(sbn.notification)
+        val shouldSnooze = OriginalDismissStrategy.shouldSnoozeInsteadOfCancel(
+            isOngoing = sbn.isOngoing,
+            isClearable = sbn.isClearable,
+            isProgressDedup = result.dedupKind == LiveUpdateNotifier.MirrorDedupKind.PROGRESS,
+            progressMax = progressMax,
+            progressIndeterminate = progressIndeterminate
+        )
         try {
-            if (sbn.isOngoing || !sbn.isClearable ||
-                result.dedupKind == LiveUpdateNotifier.MirrorDedupKind.PROGRESS ||
-                progressMax > 0 ||
-                progressIndeterminate ||
-                (hasInteractiveActions && result.dedupKind != LiveUpdateNotifier.MirrorDedupKind.OTP)
-            ) {
+            if (shouldSnooze) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     snoozeNotification(sbn.key, ONGOING_SNOOZE_DURATION_MS)
-                    // Track snoozed notification so syncSnoozedLiveUpdates pulls live progress,
-                    // message updates, and auto-clears if handled in the source app (zero duplicates!).
+                    // Track snoozed notification so syncSnoozedLiveUpdates pulls live progress
+                    // and ongoing status updates from getSnoozedNotifications() (zero duplicates!).
                     snoozedMirroredDigests[sbn.key] = contentDigest(sbn)
                     if (isLiveProgressOrStore(sbn)) {
                         fastPollSnoozedKeys.add(sbn.key)
@@ -426,11 +550,56 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    private fun extractMessagingTail(extras: android.os.Bundle): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return ""
+        @Suppress("DEPRECATION")
+        return extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            ?.let(Notification.MessagingStyle.Message::getMessagesFromBundleArray)
+            ?.let { msgs -> "${msgs.size}:${msgs.lastOrNull()?.text?.toString().orEmpty()}" }
+            .orEmpty()
+    }
+
     private fun hasInteractiveSourceActions(notification: Notification): Boolean {
         if (notification.actions?.any { it.actionIntent != null } == true) return true
         return runCatching {
             Notification.WearableExtender(notification).actions.any { it.actionIntent != null }
         }.getOrDefault(false)
+    }
+
+    private fun isClearableInteractiveSnoozeCandidate(sbn: StatusBarNotification): Boolean {
+        val extras = sbn.notification.extras
+        val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
+        val progressIndeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
+        val shouldBeSnoozed = OriginalDismissStrategy.shouldSnoozeInsteadOfCancel(
+            isOngoing = sbn.isOngoing,
+            isClearable = sbn.isClearable,
+            isProgressDedup = false,
+            progressMax = progressMax,
+            progressIndeterminate = progressIndeterminate
+        )
+        return !shouldBeSnoozed && !isLiveProgressOrStore(sbn) && hasInteractiveSourceActions(sbn.notification)
+    }
+
+    /**
+     * Releases any clearable, non-ongoing, non-progress notifications that v2.5.14/v2.5.15
+     * snoozed for 24h because they had interactive actions (e.g. WhatsApp Reply / Mark as read).
+     * If Android keeps a snoozed key in SnoozeHelper despite snoozeNotification(key, 1L),
+     * we record its current digest in [legacySnoozedDigests] so any NEW incoming message on that
+     * key still gets mirrored until the source app cancels it or the old snooze expires.
+     */
+    private fun recoverStaleSnoozedInteractiveNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nowMs = System.currentTimeMillis()
+        prefs.ensureLegacyInteractiveSnoozeRecoveryWindow(nowMs, ONGOING_SNOOZE_DURATION_MS)
+        if (!prefs.isLegacyInteractiveSnoozeRecoveryActive(nowMs)) return
+        val snoozed = runCatching { snoozedNotifications?.toList() }.getOrNull().orEmpty()
+        for (sbn in snoozed) {
+            if (sbn.packageName == packageName) continue
+            if (isClearableInteractiveSnoozeCandidate(sbn)) {
+                runCatching { snoozeNotification(sbn.key, 1L) }
+                legacySnoozedDigests.putIfAbsent(sbn.key, contentDigest(sbn))
+            }
+        }
     }
 
     private fun contentDigest(sbn: StatusBarNotification): Int {
@@ -439,15 +608,7 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         val progress = extras.getInt(Notification.EXTRA_PROGRESS, -1)
         val progressMax = extras.getInt(Notification.EXTRA_PROGRESS_MAX, -1)
         val indeterminate = extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)
-        val messagingTail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            @Suppress("DEPRECATION")
-            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
-                ?.let(Notification.MessagingStyle.Message::getMessagesFromBundleArray)
-                ?.let { msgs -> "${msgs.size}:${msgs.lastOrNull()?.text?.toString().orEmpty()}" }
-                .orEmpty()
-        } else {
-            ""
-        }
+        val messagingTail = extractMessagingTail(extras)
         return "$title\n${extractLogText(sbn.notification)}\n$messagingTail\n$progress/$progressMax/$indeterminate\n${sbn.postTime}".hashCode()
     }
 
@@ -472,17 +633,38 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         val activeKeys = (activeSnapshots ?: runCatching { activeNotifications?.toList() }.getOrNull().orEmpty())
             .mapTo(mutableSetOf()) { it.key }
 
+        val legacyRecoveryActive = prefs.isLegacyInteractiveSnoozeRecoveryActive(System.currentTimeMillis())
+
         for (sbn in snoozed) {
             if (sbn.packageName == packageName) continue
+            val isLegacyRecovered = legacySnoozedDigests.containsKey(sbn.key)
             val isTracked = snoozedMirroredDigests.containsKey(sbn.key)
-            if (!isTracked && !isLiveProgressOrStore(sbn)) continue
+            val isNewLegacyPendingSnooze = !isTracked &&
+                !isLegacyRecovered &&
+                legacyRecoveryActive &&
+                isClearableInteractiveSnoozeCandidate(sbn)
+            if (!isTracked && !isLegacyRecovered && !isNewLegacyPendingSnooze && !isLiveProgressOrStore(sbn)) continue
             val digest = contentDigest(sbn)
+            if (isLegacyRecovered || isNewLegacyPendingSnooze) {
+                if (isLegacyRecovered && legacySnoozedDigests[sbn.key] == digest) continue
+                legacySnoozedDigests[sbn.key] = digest
+                runCatching { snoozeNotification(sbn.key, 1L) }
+                if (isStaleNonOngoingNotification(sbn) && !LiveUpdateNotifier.hasActiveMirrorForSourceKey(sbn.key)) {
+                    continue
+                }
+                LiveUpdateNotifier.reviveSourceKeyOnFreshPost(applicationContext, sbn.key)
+                runCatching {
+                    LiveUpdateNotifier.maybeMirror(applicationContext, prefs, sbn)
+                }.onFailure {
+                    Log.w(TAG, "Failed to refresh legacy snoozed mirror ${sbn.key}", it)
+                }
+                continue
+            }
             if (isTracked && snoozedMirroredDigests[sbn.key] == digest) continue
             snoozedMirroredDigests[sbn.key] = digest
             runCatching {
-                val result = LiveUpdateNotifier.maybeMirror(applicationContext, prefs, sbn)
+                val result = LiveUpdateNotifier.maybeMirror(applicationContext, prefs, sbn, suppressAlert = true)
                 if (!result.mirrored && !isLiveProgressOrStore(sbn)) {
-                    snoozedMirroredDigests.remove(sbn.key)
                     fastPollSnoozedKeys.remove(sbn.key)
                 } else if (isLiveProgressOrStore(sbn)) {
                     fastPollSnoozedKeys.add(sbn.key)
@@ -500,6 +682,14 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
             fastPollSnoozedKeys.remove(key)
             LiveUpdateNotifier.cancelMirroredSourceKey(applicationContext, key)
         }
+        val removedLegacyKeys = legacySnoozedDigests.keys.filter { key ->
+            key !in snoozedByKey && key !in activeKeys
+        }
+        for (key in removedLegacyKeys) {
+            legacySnoozedDigests.remove(key)
+            LiveUpdateNotifier.cancelMirroredSourceKey(applicationContext, key)
+        }
+        legacySnoozedDigests.keys.retainAll(snoozedByKey.keys)
         fastPollSnoozedKeys.retainAll(snoozedMirroredDigests.keys)
 
         if (fastPollSnoozedKeys.isNotEmpty()) {
@@ -507,22 +697,9 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
         }
     }
 
-    private fun cancelSnoozedSourceInternal(sourceKey: String) {
-        if (destroyed || !listenerConnected || sourceKey.isBlank()) return
-        val wasSnoozed = snoozedMirroredDigests.remove(sourceKey) != null
+    private fun stopFastPollForSnoozedSourceInternal(sourceKey: String) {
+        if (destroyed || sourceKey.isBlank()) return
         fastPollSnoozedKeys.remove(sourceKey)
-        if (!wasSnoozed) return
-        runCatching {
-            val isSnoozedNow = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                snoozedNotifications?.any { it.key == sourceKey } == true
-            } else {
-                false
-            }
-            if (isSnoozedNow) {
-                rememberSelfDismissedSourceKey(sourceKey)
-                cancelNotification(sourceKey)
-            }
-        }
     }
 
     private fun scheduleSnoozedPoll(forceReschedule: Boolean = false) {
@@ -611,9 +788,9 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
             listener.mainHandler.post { listener.scheduleSnoozedPoll(forceReschedule = true) }
         }
 
-        internal fun cancelSnoozedSource(sourceKey: String) {
+        internal fun stopFastPollForSnoozedSource(sourceKey: String) {
             val listener = activeInstance ?: return
-            listener.processingHandler.post { listener.cancelSnoozedSourceInternal(sourceKey) }
+            listener.processingHandler.post { listener.stopFastPollForSnoozedSourceInternal(sourceKey) }
         }
 
         fun isSourceNotificationActive(key: String): Boolean? {

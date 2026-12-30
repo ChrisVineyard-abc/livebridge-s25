@@ -2484,14 +2484,18 @@ object LiveUpdateNotifier {
             }
             rightContentIcon?.let(builder::setLargeIcon)
 
-            val chipIcon = runCatching {
-                (preferredSmallIcon ?: IconCompat.createWithResource(
-                    context,
-                    AppIcons.resolve(R.drawable.ic_stat_liveupdate, useOneUiIcons)
-                ))
-                    .toIcon(context)
-            }.getOrNull()
             val cardBitmapIcon = leftBitmap?.let { android.graphics.drawable.Icon.createWithBitmap(it) }
+            val chipIcon = if (appPresentationOverride.iconSource == NotificationIconSource.APP && cardBitmapIcon != null) {
+                cardBitmapIcon
+            } else {
+                runCatching {
+                    (preferredSmallIcon ?: IconCompat.createWithResource(
+                        context,
+                        AppIcons.resolve(R.drawable.ic_stat_liveupdate, useOneUiIcons)
+                    ))
+                        .toIcon(context)
+                }.getOrNull()
+            }
 
             builder.addExtras(
                 android.os.Bundle().apply {
@@ -2535,9 +2539,16 @@ object LiveUpdateNotifier {
             }
         }.getOrNull()
         tapIntent?.let(builder::setContentIntent)
+        val sourceHasReplyAction = source.actions?.any { hasRemoteInput(it) && it.actionIntent != null } == true
+        if (sourceHasReplyAction) {
+            ReplySessionRegistry.record(sbn.key, mirrorIdForKey(sbn.key), sbn)
+        } else {
+            ReplySessionRegistry.remove(sbn.key)
+        }
         if (preferMediaControls ||
             callMirrorActive ||
             appPresentationOverride.interactiveActions ||
+            sourceHasReplyAction ||
             smartRuleId == "vpn" ||
             mirrorChannel == MirrorNotificationChannel.NETWORK_CONNECTIONS ||
             isLikelyVpnPackage(sourcePackageNameLower, parserDictionary)
@@ -4866,17 +4877,32 @@ object LiveUpdateNotifier {
         )
         selected.forEachIndexed { slotIndex, choice ->
             val frameworkAction = actions.getOrNull(choice.index) ?: return@forEachIndexed
-            val compatAction = toCompatAction(
-                context = context,
-                frameworkAction = frameworkAction,
-                notificationId = notificationId,
-                actionIndex = slotIndex,
-                sourceKey = sbn.key,
-                mirrorKey = mirrorKey,
-                titleOverride = null,
-                inferredSemanticAction = choice.inferredSemanticAction,
-                shouldDismissMirror = choice.shouldDismissMirror
-            ) ?: return@forEachIndexed
+            val compatAction = if (hasRemoteInput(frameworkAction) && !frameworkAction.remoteInputs.isNullOrEmpty()) {
+                toReplyProxyCompatAction(context, sbn, frameworkAction)
+                    ?: toCompatAction(
+                        context = context,
+                        frameworkAction = frameworkAction,
+                        notificationId = notificationId,
+                        actionIndex = slotIndex,
+                        sourceKey = sbn.key,
+                        mirrorKey = mirrorKey,
+                        titleOverride = null,
+                        inferredSemanticAction = choice.inferredSemanticAction,
+                        shouldDismissMirror = choice.shouldDismissMirror
+                    )
+            } else {
+                toCompatAction(
+                    context = context,
+                    frameworkAction = frameworkAction,
+                    notificationId = notificationId,
+                    actionIndex = slotIndex,
+                    sourceKey = sbn.key,
+                    mirrorKey = mirrorKey,
+                    titleOverride = null,
+                    inferredSemanticAction = choice.inferredSemanticAction,
+                    shouldDismissMirror = choice.shouldDismissMirror
+                )
+            } ?: return@forEachIndexed
             builder.addAction(compatAction)
         }
     }
@@ -6003,6 +6029,155 @@ object LiveUpdateNotifier {
         val code: String,
         val aggregateKey: String
     )
+
+    private fun toReplyProxyCompatAction(
+        context: Context,
+        sbn: StatusBarNotification,
+        frameworkAction: Notification.Action
+    ): NotificationCompat.Action? {
+        val originalIntent = frameworkAction.actionIntent ?: return null
+        val primaryRemoteInput = frameworkAction.remoteInputs?.firstOrNull() ?: return null
+        val mirrorKey = sbn.key
+        val mirrorNotificationId = mirrorIdForKey(mirrorKey)
+        val proxyIntent = buildReplyEditorIntent(
+            context = context,
+            sbn = sbn,
+            originalIntent = originalIntent,
+            resultKey = primaryRemoteInput.resultKey,
+            replyLabel = frameworkAction.title?.toString(),
+            replyHint = primaryRemoteInput.label?.toString(),
+            mirrorNotificationId = mirrorNotificationId
+        )
+        val proxyPendingIntent = PendingIntent.getActivity(
+            context,
+            (mirrorKey + primaryRemoteInput.resultKey).hashCode(),
+            proxyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        return try {
+            val copied = NotificationCompat.Action.Builder.fromAndroidAction(frameworkAction).build()
+            val actionBuilder = NotificationCompat.Action.Builder(
+                transparentActionIcon,
+                frameworkAction.title ?: NativeAppStrings.text(context, "Reply", "Ответить", "Responder", "Antworten", "Yanıtla", "Trả lời"),
+                proxyPendingIntent
+            )
+                .addExtras(copied.extras)
+                .setAllowGeneratedReplies(copied.allowGeneratedReplies)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                .setShowsUserInterface(true)
+                .setContextual(copied.isContextual)
+                .setAuthenticationRequired(copied.isAuthenticationRequired)
+            (copied.remoteInputs.orEmpty().asList() + copied.dataOnlyRemoteInputs.orEmpty().asList())
+                .distinctBy { it.resultKey }
+                .forEach(actionBuilder::addRemoteInput)
+            actionBuilder.build()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to build proxy reply action for mirrorKey=$mirrorKey", e)
+            null
+        }
+    }
+
+    private fun buildReplyEditorIntent(
+        context: Context,
+        sbn: StatusBarNotification,
+        originalIntent: PendingIntent,
+        resultKey: String,
+        replyLabel: String?,
+        replyHint: String?,
+        mirrorNotificationId: Int
+    ): Intent {
+        val source = sbn.notification
+        val mirrorKey = sbn.key
+        val extras = source.extras
+        val conversationTitle = (
+            extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+                ?: extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+            )?.takeIf { it.isNotBlank() }
+        val latestMessageText = extras?.getCharSequence(Notification.EXTRA_TEXT)
+            ?.toString()?.takeIf { it.isNotBlank() }?.take(200)
+        val replyAccentColor = source.color.takeIf { it != Notification.COLOR_DEFAULT }
+        return Intent(context, ReplyInputActivity::class.java).apply {
+            action = ReplyProxyService.ACTION_PROXY_REPLY
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(ReplyProxyService.EXTRA_ORIGINAL_PENDING_INTENT, originalIntent)
+            putExtra(ReplyProxyService.EXTRA_MIRROR_KEY, mirrorKey)
+            putExtra(ReplyProxyService.EXTRA_RESULT_KEY, resultKey)
+            putExtra(ReplyProxyService.EXTRA_THREAD_KEY, mirrorKey)
+            putExtra(ReplyProxyService.EXTRA_MIRROR_NOTIFICATION_ID, mirrorNotificationId)
+            putExtra(ReplyProxyService.EXTRA_SOURCE_KEY, mirrorKey)
+            putExtra(ReplyProxyService.EXTRA_REPLY_LABEL, replyLabel)
+            putExtra(ReplyProxyService.EXTRA_REPLY_HINT, replyHint)
+            putExtra(ReplyProxyService.EXTRA_REPLY_CONVERSATION, conversationTitle)
+            putExtra(ReplyProxyService.EXTRA_REPLY_CONTEXT_TEXT, latestMessageText)
+            putExtra(ReplyProxyService.EXTRA_REPLY_SOURCE_PACKAGE, sbn.packageName)
+            if (replyAccentColor != null) {
+                putExtra(ReplyProxyService.EXTRA_REPLY_ACCENT_COLOR, replyAccentColor)
+            }
+        }
+    }
+
+    internal fun isMirrorPosted(context: Context, mirrorKey: String): Boolean {
+        if (mirrorKey.isBlank()) return false
+        val expectedId = mirrorIdForKey(mirrorKey)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            ?: return ReplySessionRegistry.get(mirrorKey) != null
+        return try {
+            manager.activeNotifications.any { it.id == expectedId }
+        } catch (_: Exception) {
+            ReplySessionRegistry.get(mirrorKey) != null
+        }
+    }
+
+    internal fun replyableMirrorKeys(context: Context): List<String> {
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val activeIds = try {
+            manager?.activeNotifications?.map { it.id }?.toSet()
+        } catch (_: Exception) {
+            null
+        }
+        return ReplySessionRegistry.allNewestFirst()
+            .filter { entry ->
+                val posted = activeIds == null || entry.notificationId in activeIds
+                if (!posted) {
+                    ReplySessionRegistry.remove(entry.mirrorKey)
+                }
+                posted
+            }
+            .map { it.mirrorKey }
+    }
+
+    internal fun replyEditorIntent(context: Context, mirrorKey: String): Intent? {
+        val entry = ReplySessionRegistry.get(mirrorKey) ?: return null
+        val source = entry.sbn.notification
+        val replyAction = source.actions?.firstOrNull { action ->
+            !action.remoteInputs.isNullOrEmpty() && action.actionIntent != null
+        } ?: return null
+        val remoteInput = replyAction.remoteInputs!!.first()
+        val originalIntent = replyAction.actionIntent ?: return null
+        return buildReplyEditorIntent(
+            context = context,
+            sbn = entry.sbn,
+            originalIntent = originalIntent,
+            resultKey = remoteInput.resultKey,
+            replyLabel = replyAction.title?.toString(),
+            replyHint = remoteInput.label?.toString(),
+            mirrorNotificationId = entry.notificationId
+        )
+    }
+
+    fun cancelMirroredForReply(context: Context, mirrorKey: String) {
+        if (mirrorKey.isBlank()) return
+        val notificationId = mirrorIdForKey(mirrorKey)
+        val sourceKey = ReplySessionRegistry.get(mirrorKey)?.sbn?.key ?: mirrorKey
+        ReplySessionRegistry.remove(mirrorKey)
+        val manager = NotificationManagerCompat.from(context)
+        cancelMirroredNotification(manager, notificationId)
+        LiveUpdateNotificationListenerService.requestCancelSourceNotification(
+            sourceKey = sourceKey,
+            mirrorKey = mirrorKey,
+            mirrorNotificationId = notificationId
+        )
+    }
 
     private data class OtpCandidate(
         val code: String,

@@ -761,7 +761,43 @@ class LiveUpdateNotificationListenerService : NotificationListenerService() {
 
     companion object {
         @Volatile
-        private var activeInstance: LiveUpdateNotificationListenerService? = null
+        internal var activeInstance: LiveUpdateNotificationListenerService? = null
+            private set
+
+        private val programmaticReplyCancelDeadlines =
+            java.util.concurrent.ConcurrentHashMap<String, Long>()
+        private const val PROGRAMMATIC_REPLY_CANCEL_TTL_MS = 10_000L
+
+        internal fun rememberProgrammaticReplyCancel(
+            sourceKey: String,
+            mirrorKey: String,
+            mirrorNotificationId: Int
+        ) {
+            val expiresAtMs = SystemClock.elapsedRealtime() + PROGRAMMATIC_REPLY_CANCEL_TTL_MS
+            listOf(sourceKey, mirrorKey, "mirror_id:$mirrorNotificationId")
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { programmaticReplyCancelDeadlines[it] = expiresAtMs }
+        }
+
+        internal fun requestCancelSourceNotification(
+            context: Context? = null,
+            sourceKey: String?,
+            mirrorKey: String = "",
+            mirrorNotificationId: Int = -1
+        ) {
+            val keyToCancel = sourceKey?.takeIf { it.isNotBlank() } ?: return
+            rememberProgrammaticReplyCancel(keyToCancel, mirrorKey, mirrorNotificationId)
+            val listener = activeInstance
+            if (listener != null) {
+                listener.mainHandler.post {
+                    runCatching { listener.cancelNotification(keyToCancel) }
+                        .onFailure { Log.w(TAG, "Failed to cancel replied source notification: $keyToCancel", it) }
+                }
+            } else if (context != null) {
+                requestRebindIfEnabled(context, "cancel_replied_source")
+            }
+        }
 
         fun isConnected(): Boolean = activeInstance?.listenerConnected == true
 

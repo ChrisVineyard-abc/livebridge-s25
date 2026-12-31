@@ -2525,10 +2525,19 @@ object LiveUpdateNotifier {
             builder.addAction(buildCopyOtpAction(context, sbn, otpOverride.code))
         }
 
-        // Attach the source notification's PendingIntent directly (no BroadcastReceiver trampoline,
-        // which Android 12+/16+ BAL restrictions silently block). Fall back to launching the
-        // source app if the notification had no contentIntent.
-        val tapIntent = source.contentIntent ?: runCatching {
+        val sourceHasReplyAction = source.actions?.any { hasRemoteInput(it) && it.actionIntent != null } == true
+        val contentTapMirrorKey = synchronized(stateLock) {
+            sbnToOtpAggregateKey[sbn.key]
+                ?: sbnToAggregateKey[sbn.key]
+                ?: sbn.key
+        }
+        val shouldDismissMirrorOnTap = sourceHasReplyAction &&
+            !preferMediaControls &&
+            !callMirrorActive &&
+            smartRuleId != "vpn" &&
+            mirrorChannel != MirrorNotificationChannel.NETWORK_CONNECTIONS &&
+            !isLikelyVpnPackage(sourcePackageNameLower, parserDictionary)
+        val rawTapIntent = source.contentIntent ?: runCatching {
             context.packageManager.getLaunchIntentForPackage(sbn.packageName)?.let { launch ->
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 PendingIntent.getActivity(
@@ -2539,8 +2548,21 @@ object LiveUpdateNotifier {
                 )
             }
         }.getOrNull()
+        val tapIntent = if (rawTapIntent != null && shouldDismissMirrorOnTap && rawTapIntent.isActivity) {
+            MirrorActionHelper.wrapActionPendingIntent(
+                context = context,
+                notificationId = mirrorIdForKey(contentTapMirrorKey),
+                actionIndex = 999,
+                sourceKey = sbn.key,
+                mirrorKey = contentTapMirrorKey,
+                sourcePendingIntent = rawTapIntent,
+                remoteInputs = null,
+                shouldDismissMirror = true
+            )
+        } else {
+            rawTapIntent
+        }
         tapIntent?.let(builder::setContentIntent)
-        val sourceHasReplyAction = source.actions?.any { hasRemoteInput(it) && it.actionIntent != null } == true
         if (sourceHasReplyAction) {
             ReplySessionRegistry.record(sbn.key, mirrorIdForKey(sbn.key), sbn)
         } else {
